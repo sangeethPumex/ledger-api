@@ -131,6 +131,7 @@ All routes need the `X-API-Key` header, or the server answers `401`. The paths b
 | Copilot | `/copilot` (nudges, wants, mode, mutes, check), `/insights` |
 | Reminders | `/jogger` (lists, push subscribe, test, unsubscribe) |
 | Garage | `/vehicles` (logs, files) |
+| Statements | `POST /statements/import` (see [Statement import](#statement-import)) |
 | Maintenance | `POST /maintenance/purge` |
 
 Routes are registered in each module's `RegisterRoutes`, so that is the source of truth.
@@ -171,6 +172,19 @@ filter type = "request" | stats avg(duration_ms), max(duration_ms), count() by m
 ## SMS parsing
 
 Messages in a known format (Federal, HDFC, Union and Kotak UPI alerts) are read by the rules in [`internal/module/transactions/rules.go`](internal/module/transactions/rules.go), with no LLM call. Everything else goes to the LLM, as do payees a format alone cannot classify (card bills, loans, pay later, names close to the holder's) and every message of a person with a `_PARSE_HINT`. Rule-read transactions have `model: "rules"` and no suggested category.
+
+## Statement import
+
+`POST /statements/import` takes a multipart form:
+
+| Field | Meaning |
+|---|---|
+| `account_id` | The account the statements belong to. Its bank picks the layout: HDFC (app or net banking), Kotak or Union Bank |
+| `files` | Up to 12 statements, PDF or the text taken from one (10 MB each, 30 MB in all) |
+| `password` | Optional, for protected PDFs |
+| `apply` | `true` saves. Anything else only reports what would be added |
+
+Files are read in parallel. Every row is checked against the statement's running balance, rows already recorded (SMS, manual or an earlier import) are skipped, and the rest are saved in one database transaction. Nothing is edited or deleted, and if one file cannot be read nothing is saved. PDFs need `pdftotext` (poppler-utils; the Docker image has it).
 
 ## Docker
 

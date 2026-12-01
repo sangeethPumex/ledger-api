@@ -34,6 +34,7 @@ import (
 	"ledger-backend/internal/module/purge"
 	"ledger-backend/internal/module/raw_transactions"
 	"ledger-backend/internal/module/snapshots"
+	"ledger-backend/internal/module/statements"
 	"ledger-backend/internal/module/stocks"
 	"ledger-backend/internal/module/transactions"
 	"ledger-backend/internal/module/vehicles"
@@ -269,6 +270,7 @@ func build(ctx context.Context, db *mongo.Database, u user, chatLLM, parseLLM *n
 	copilot.RegisterRoutes(mux, copilot.NewController(copSvc), auth)
 	views.RegisterRoutes(mux, views.NewController(viewSvc), auth)
 	snapshots.RegisterRoutes(mux, snapshots.NewController(snapSvc), auth)
+	statements.RegisterRoutes(mux, statements.NewController(statements.NewService(db, accSvc, vendSvc, catSvc, u.Holder)), auth)
 	vehicles.RegisterRoutes(mux, vehicles.NewController(vehSvc), auth)
 	purge.RegisterRoutes(mux, purge.NewController(purge.NewService(db, accSvc)), auth)
 
