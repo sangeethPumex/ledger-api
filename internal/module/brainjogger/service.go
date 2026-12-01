@@ -13,6 +13,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"ledger-backend/internal/cwlog"
 	"ledger-backend/internal/ist"
 )
 
@@ -210,7 +211,9 @@ func (s *Service) Run(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
+		done := cwlog.Job(ctx, "reminders")
 		s.Tick(ctx, time.Now())
+		done(nil)
 		select {
 		case <-ctx.Done():
 			return

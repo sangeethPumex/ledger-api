@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 
+	"ledger-backend/internal/cwlog"
 	"ledger-backend/internal/ist"
 	"ledger-backend/internal/module/accounts"
 	"ledger-backend/internal/module/brainjogger"
@@ -628,7 +629,10 @@ func (s *Service) Run(ctx context.Context, every time.Duration) {
 	defer t.Stop()
 	for {
 		tctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		if err := s.Tick(tctx, time.Now()); err != nil {
+		done := cwlog.Job(ctx, "copilot")
+		err := s.Tick(tctx, time.Now())
+		done(err)
+		if err != nil {
 			log.Printf("copilot: %v", err)
 		}
 		cancel()

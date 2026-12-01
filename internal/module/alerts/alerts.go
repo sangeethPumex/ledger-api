@@ -16,6 +16,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"golang.org/x/sync/errgroup"
 
+	"ledger-backend/internal/cwlog"
 	"ledger-backend/internal/module/funds"
 	"ledger-backend/internal/module/stocks"
 )
@@ -260,7 +261,10 @@ func (s *Service) Run(ctx context.Context, every time.Duration) {
 			return
 		case <-t.C:
 			rctx, cancel := context.WithTimeout(ctx, time.Minute)
-			if _, err := s.Refresh(rctx, time.Now()); err != nil {
+			done := cwlog.Job(ctx, "alerts")
+			_, err := s.Refresh(rctx, time.Now())
+			done(err)
+			if err != nil {
 				log.Printf("alerts refresh: %v", err)
 			}
 			cancel()

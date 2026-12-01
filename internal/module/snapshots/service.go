@@ -10,6 +10,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"ledger-backend/internal/cwlog"
 	"ledger-backend/internal/ist"
 	"ledger-backend/internal/module/accounts"
 	"ledger-backend/internal/module/cards"
@@ -415,7 +416,10 @@ func (s *Service) Run(ctx context.Context, every time.Duration) {
 	defer t.Stop()
 	for {
 		tctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		if err := s.Tick(tctx, time.Now()); err != nil {
+		done := cwlog.Job(ctx, "snapshots")
+		err := s.Tick(tctx, time.Now())
+		done(err)
+		if err != nil {
 			log.Printf("snapshots: %v", err)
 		}
 		cancel()

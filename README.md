@@ -88,6 +88,7 @@ The names come from `PEOPLE` (comma-separated, default `ME`). A person is switch
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | yes | LLM used to parse messages into transactions and for dashboard chat |
 | `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` | for push | Generate with `go run ./cmd/vapidgen` |
 | `S3_BUCKET`, `AWS_REGION` | for uploads | Without a bucket, file uploads answer 503 |
+| `CLOUDWATCH_LOG_GROUP`, `AWS_REGION` | no | Also send logs to this CloudWatch log group (see [Logging](#logging)) |
 | `YAHOO_CHART_URL` | no | Override the stock price source |
 | `INFLATION_PCT` | no | Inflation used in projections |
 
@@ -145,6 +146,27 @@ Routes are registered in each module's `RegisterRoutes`, so that is the source o
 | Reminder / push check | every 30 s |
 | Vehicle paper reminders | hourly |
 | Delete raw messages older than 5 days | hourly (transactions stay) |
+
+## Logging
+
+With `CLOUDWATCH_LOG_GROUP` set, the server also sends JSON events to that log group, in one stream per ISO week (`backend-2026-W49`). Create the group first and set its retention there. The AWS identity needs `logs:CreateLogStream` and `logs:PutLogEvents` on it.
+
+| `type` | What |
+|---|---|
+| `log` | Every log line |
+| `request` | Method, path, query, headers, status, time taken, request and response bodies |
+| `outbound` | Calls to other services: host, status, time to response headers |
+| `mongo` | Database command, collection, time taken (successful `getMore` is skipped) |
+| `worker` | Each background job run and how long it took |
+| `runtime` | Once a minute: memory and heap, goroutines, threads, GC and scheduler metrics |
+
+Request and response bodies contain **everyone's financial data** (first 32 KB of each, JSON and text only), so limit who can read the group. API keys, auth and cookie headers, and JSON fields such as `token`, `password` and push subscription keys are redacted. A Go crash (unrecovered panic in a background job) is printed to stderr only.
+
+In CloudWatch Logs Insights, for example, the slowest routes:
+
+```
+filter type = "request" | stats avg(duration_ms), max(duration_ms), count() by method, path | sort by `avg(duration_ms)` desc
+```
 
 ## SMS parsing
 

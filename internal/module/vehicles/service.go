@@ -15,6 +15,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"ledger-backend/internal/cwlog"
 	"ledger-backend/internal/ist"
 	"ledger-backend/internal/module/brainjogger"
 )
@@ -393,7 +394,10 @@ func (s *Service) Run(ctx context.Context, every time.Duration) {
 	defer t.Stop()
 	for {
 		rctx, cancel := context.WithTimeout(ctx, time.Minute)
-		if err := s.Remind(rctx, time.Now()); err != nil {
+		done := cwlog.Job(ctx, "vehicle-reminders")
+		err := s.Remind(rctx, time.Now())
+		done(err)
+		if err != nil {
 			log.Printf("vehicles: reminders: %v", err)
 		}
 		cancel()

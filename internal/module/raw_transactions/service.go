@@ -8,6 +8,8 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"ledger-backend/internal/cwlog"
 )
 
 type Service struct{ col *mongo.Collection }
@@ -100,7 +102,9 @@ const KeepFor = 5 * 24 * time.Hour
 // Sweep deletes messages older than KeepFor every interval, until ctx ends. Pending and failed ones are kept: they are not parsed yet.
 func (s *Service) Sweep(ctx context.Context, interval time.Duration) {
 	for {
+		done := cwlog.Job(ctx, "raw-sweep")
 		r, err := s.col.DeleteMany(ctx, bson.M{"received_at": bson.M{"$lt": time.Now().Add(-KeepFor)}, "status": bson.M{"$nin": bson.A{StatusPending, StatusFailed}}})
+		done(err)
 		if err != nil {
 			log.Printf("raw sweep: %v", err)
 		} else if r.DeletedCount > 0 {

@@ -5,13 +5,16 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/joho/godotenv"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"ledger-backend/internal/cwlog"
 	"ledger-backend/internal/middleware"
 	"ledger-backend/internal/module/accounts"
 	"ledger-backend/internal/module/alerts"
@@ -60,19 +63,36 @@ func envOr(k, def string) string {
 func mustEnv(k string) string {
 	v := os.Getenv(k)
 	if v == "" {
-		log.Fatalf("missing env var %s", k)
+		fatalf("missing env var %s", k)
 	}
 	return v
 }
 
 func check(err error) {
 	if err != nil {
-		log.Fatal(err)
+		fatalf("%v", err)
 	}
 }
 
+// fatalf is log.Fatalf that gets the message to CloudWatch before exiting.
+func fatalf(format string, args ...any) {
+	log.Printf(format, args...)
+	cwlog.Flush()
+	os.Exit(1)
+}
+
 func main() {
-	_ = godotenv.Load(".env")        // real env vars win; missing file is fine
+	_ = godotenv.Load(".env") // real env vars win; missing file is fine
+	// Logs also go to this CloudWatch group when it is set. First, so that startup failures get there.
+	check(cwlog.Setup(context.Background(), os.Getenv("CLOUDWATCH_LOG_GROUP")))
+	// A deploy or Ctrl-C stops the process; send the buffered events before it goes.
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		log.Printf("stopping: %v", <-stop)
+		cwlog.Flush()
+		os.Exit(0)
+	}()
 	model := mustEnv("GEMINI_MODEL") // gemini-3.1-flash-lite: 15 requests/min, 500/day, 250K tokens/min on the free tier
 	port := mustEnv("PORT")
 	// One budget for connecting every user's cluster and building their services (index creation); slow Atlas links need more than 10s.
@@ -108,19 +128,19 @@ func main() {
 		}
 	}
 	if len(users) == 0 {
-		log.Fatal("set <NAME>_SECRET (default name ME) with its MONGODB_URI / MONGODB_DB / HOLDER; see .env.example")
+		fatalf("set <NAME>_SECRET (default name ME) with its MONGODB_URI / MONGODB_DB / HOLDER; see .env.example")
 	}
 	seenName, seenKey := map[string]bool{}, map[string]bool{}
 	var tenants []middleware.Tenant
 	for _, u := range users {
 		if u.Name == "" || u.APISecret == "" || u.MongoURI == "" || u.DB == "" || u.Holder == "" || seenName[u.Name] || seenKey[u.APISecret] {
-			log.Fatalf("%q needs its own secret, mongodb_uri, db and holder (two people cannot share a secret)", u.Name)
+			fatalf("%q needs its own secret, mongodb_uri, db and holder (two people cannot share a secret)", u.Name)
 		}
 		seenName[u.Name], seenKey[u.APISecret] = true, true
-		client, err := mongo.Connect(options.Client().ApplyURI(u.MongoURI))
+		client, err := mongo.Connect(options.Client().ApplyURI(u.MongoURI).SetMonitor(cwlog.Mongo(u.Name)))
 		check(err)
 		check(client.Ping(ctx, nil))
-		tenants = append(tenants, middleware.Tenant{Key: u.APISecret, Handler: build(ctx, client.Database(u.DB), u, chatLLM, parseLLM, store, yahooURL)})
+		tenants = append(tenants, middleware.Tenant{Key: u.APISecret, Handler: cwlog.Tag(u.Name, build(ctx, client.Database(u.DB), u, chatLLM, parseLLM, store, yahooURL))})
 	}
 
 	// Every endpoint lives under /finance/api, e.g. /finance/api/transactions.
@@ -128,7 +148,7 @@ func main() {
 	root.Handle("/finance/api/", http.StripPrefix("/finance/api", middleware.ByKey(tenants)))
 
 	log.Printf("listening on :%s for %d user(s)", port, len(users))
-	log.Fatal(http.ListenAndServe(":"+port, root))
+	fatalf("%v", http.ListenAndServe(":"+port, cwlog.Requests(root)))
 }
 
 // user is one person's slice of the app: a cluster and database of their own and the key that reaches it.
@@ -141,6 +161,7 @@ func build(ctx context.Context, db *mongo.Database, u user, chatLLM, parseLLM *n
 	cache := middleware.NewCache(45*time.Second, "/dashboard", "/dashboard/daily", "/dashboard/networth", "/insights", "/insights/patterns")
 	apiKey := middleware.APIKey(u.APISecret)
 	auth := func(h http.Handler) http.Handler { return apiKey(cache.Wrap(h)) } // the key is checked before the cache is read
+	jobs := cwlog.WithUser(context.Background(), u.Name)                       // labels the background jobs' log events
 	rawSvc := raw_transactions.NewService(db)
 	catSvc, err := categories.NewService(ctx, db)
 	check(err)
@@ -163,16 +184,16 @@ func build(ctx context.Context, db *mongo.Database, u user, chatLLM, parseLLM *n
 	stockSvc.OnRefresh = cache.Clear
 	alertSvc, err := alerts.NewService(ctx, db, stockSvc, fundSvc)
 	check(err)
-	go alertSvc.Run(context.Background(), 5*time.Minute)
+	go alertSvc.Run(jobs, 5*time.Minute)
 	portSvc, err := portfolio.NewService(ctx, db, fundSvc, stockSvc, accSvc)
 	check(err)
 	profSvc := profile.NewService(db)
 	mandSvc := mandates.NewService(db)
 	jogSvc := brainjogger.NewService(db)
-	go jogSvc.Run(context.Background(), 30*time.Second)
+	go jogSvc.Run(jobs, 30*time.Second)
 	vehSvc, err := vehicles.NewService(ctx, db, store, jogSvc)
 	check(err)
-	go vehSvc.Run(context.Background(), time.Hour)
+	go vehSvc.Run(jobs, time.Hour)
 	budSvc, err := budgets.NewService(ctx, db)
 	check(err)
 	viewSvc, err := views.NewService(ctx, db)
@@ -186,23 +207,23 @@ func build(ctx context.Context, db *mongo.Database, u user, chatLLM, parseLLM *n
 	check(err)
 	dashSvc.UseCopilot(copSvc)
 	// Rules run every 15 minutes and whenever a parsed message lands.
-	go copSvc.Run(context.Background(), 15*time.Minute)
+	go copSvc.Run(jobs, 15*time.Minute)
 	// One row per day (balances, holdings, net worth, spending): fills the past from the transactions, then keeps today's row live.
-	go snapSvc.Run(context.Background(), 15*time.Minute)
+	go snapSvc.Run(jobs, 15*time.Minute)
 
-	go rawSvc.Sweep(context.Background(), time.Hour) // raw messages go after 5 days; transactions stay
+	go rawSvc.Sweep(jobs, time.Hour) // raw messages go after 5 days; transactions stay
 
 	// Parse messages as ledger-api inserts them (change stream); sequential, so one LLM call at a time.
 	// The watcher also fires on every (re)connect, which catches up anything missed while we were down.
 	trigger := make(chan struct{}, 1)
-	go rawSvc.WatchInserts(context.Background(), func() {
+	go rawSvc.WatchInserts(jobs, func() {
 		select {
 		case trigger <- struct{}{}:
 		default: // a pass is already queued; it will pick this one up too
 		}
 	})
 	go func() {
-		if n, err := rawSvc.RetryFailed(context.Background()); err != nil {
+		if n, err := rawSvc.RetryFailed(jobs); err != nil {
 			log.Printf("retry failed: %v", err)
 		} else if n > 0 {
 			log.Printf("requeued %d failed messages", n)
@@ -212,14 +233,16 @@ func build(ctx context.Context, db *mongo.Database, u user, chatLLM, parseLLM *n
 			select {
 			case <-trigger:
 			case <-retry.C:
-				if n, err := rawSvc.RetryTransient(context.Background()); err != nil {
+				if n, err := rawSvc.RetryTransient(jobs); err != nil {
 					log.Printf("retry transient: %v", err)
 				} else if n > 0 {
 					log.Printf("requeued %d transiently failed messages", n)
 				}
 			}
-			pctx, pcancel := context.WithTimeout(context.Background(), 30*time.Minute)
+			pctx, pcancel := context.WithTimeout(jobs, 30*time.Minute)
+			done := cwlog.Job(pctx, "parse")
 			txSvc.ParsePending(pctx)
+			done(nil)
 			copSvc.Poke()
 			pcancel()
 		}
