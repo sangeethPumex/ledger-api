@@ -55,17 +55,17 @@ func TestImportTwice(t *testing.T) {
 		return n
 	}
 
-	rep, err := s.Import(ctx, a.ID, files, "", false)
+	rep, err := s.Import(ctx, a.ID, files, "", false, nil)
 	must(err)
 	if len(rep.Add) != 2 || rep.Applied || count() != 0 {
 		t.Fatalf("preview: add %d, applied %v, stored %d", len(rep.Add), rep.Applied, count())
 	}
-	rep, err = s.Import(ctx, a.ID, files, "", true)
+	rep, err = s.Import(ctx, a.ID, files, "", true, nil)
 	must(err)
 	if !rep.Applied || count() != 2 {
 		t.Fatalf("import: applied %v, stored %d", rep.Applied, count())
 	}
-	rep, err = s.Import(ctx, a.ID, files, "", true)
+	rep, err = s.Import(ctx, a.ID, files, "", true, nil)
 	must(err)
 	if rep.AlreadyThere != 2 || len(rep.Add) != 0 || count() != 2 {
 		t.Fatalf("again: there %d, add %d, stored %d", rep.AlreadyThere, len(rep.Add), count())
@@ -73,7 +73,7 @@ func TestImportTwice(t *testing.T) {
 	// A deleted transaction comes back, over the raw message it left behind.
 	_, err = txs.DeleteOne(ctx, bson.M{})
 	must(err)
-	rep, err = s.Import(ctx, a.ID, files, "", true)
+	rep, err = s.Import(ctx, a.ID, files, "", true, nil)
 	must(err)
 	if len(rep.Add) != 1 || count() != 2 {
 		t.Fatalf("after delete: add %d, stored %d", len(rep.Add), count())

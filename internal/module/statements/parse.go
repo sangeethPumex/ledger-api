@@ -39,6 +39,8 @@ func formatsFor(bank string) []format {
 		return []format{{"Kotak", "-raw", parseKotak}}
 	case strings.Contains(b, "union"):
 		return []format{{"Union Bank", "-raw", parseUnion}}
+	case strings.Contains(b, "federal"):
+		return []format{{"Federal Bank", "-raw", parseFederal}, {"Federal Bank (layout)", "-layout", parseFederal}}
 	}
 	return nil
 }
@@ -58,6 +60,12 @@ var (
 	kotakStart = regexp.MustCompile(`^\d+ (\d{2} \w{3} \d{4}) (.*)$`)
 	kotakTail  = regexp.MustCompile(`^(.*?)\s*(UPI-\d{12})\s+([\d,]+\.\d\d)\s+([\d,]+\.\d\d)\s*$`)
 	kotakOpen  = regexp.MustCompile(`Opening Balance[ -]+([\d,]+\.\d\d)`)
+
+	// Federal: "01-JAN-2026 [01-JAN-2026] narration [chq/tran id] amount balance [Cr|Dr]". Narration can wrap onto the next lines.
+	fedRow  = regexp.MustCompile(`^(\d{2}-[A-Za-z]{3}-\d{4})\s+(?:\d{2}-[A-Za-z]{3}-\d{4}\s+)?(.*?)\s+([\d,]+\.\d\d)\s+([\d,]+\.\d\d)(?:\s*(Cr|Dr))?$`)
+	fedDate = regexp.MustCompile(`^\d{2}-[A-Za-z]{3}-\d{4}\s`)
+	fedOpen = regexp.MustCompile(`(?i)(?:Opening|Brought Forward|B/F)[^\d\n]*([\d,]+\.\d\d)`)
+	fedSkip = regexp.MustCompile(`(?i)^(date|page|statement|account|customer|branch|ifsc|closing|opening|total|nomination|this is a computer|federal bank|\*)`)
 
 	unionStart   = regexp.MustCompile(`^\d{2}-\d{2}-\d{4} .*\((?:Cr|Dr)\)`)
 	unionRow     = regexp.MustCompile(`^(\d{2}-\d{2}-\d{4}) (\S+) (.+) ([\d,]+\.?\d*)\((Cr|Dr)\) ([\d,]+\.?\d*)\((?:Cr|Dr)\)$`)
@@ -386,6 +394,91 @@ func parseUnion(body, holder string) ([]Row, error) {
 		case isSelf(r.Name, holder):
 			r.Type = "transfer"
 		case r.Credit && paid[strings.ToLower(r.Name)]:
+			r.Type = "refund"
+		case r.Credit:
+			r.Type = "income"
+		default:
+			r.Type = "expense"
+		}
+	}
+	return rows, nil
+}
+
+// parseFederal reads a Federal Bank statement. It is written from the bank's usual layout and has not seen a real file: the
+// balance check rejects a misreading instead of importing it. Without a printed opening balance the first row's direction is
+// a guess from its narration, and the rows after it are checked against it.
+func parseFederal(body, holder string) ([]Row, error) {
+	var rows []Row
+	var text []string // narration lines of the row being read
+	flush := func() {
+		if len(rows) > 0 && len(text) > 0 {
+			rows[len(rows)-1].Text = strings.TrimSpace(rows[len(rows)-1].Text + " " + strings.Join(text, " "))
+		}
+		text = nil
+	}
+	pending := "" // a dated line whose amounts are still to come on the next lines
+	for _, l := range lines(body) {
+		l = strings.TrimSpace(l)
+		if pending != "" && l != "" {
+			if fedDate.MatchString(l) {
+				return nil, fmt.Errorf("could not read the row starting %.11s", pending)
+			}
+			l, pending = pending+" "+l, ""
+		}
+		if m := fedRow.FindStringSubmatch(l); m != nil {
+			flush()
+			r, err := newRow("02-Jan-2006", m[1], m[3], m[4])
+			if err != nil {
+				return nil, err
+			}
+			r.Text = m[2]
+			rows = append(rows, r)
+		} else if fedDate.MatchString(l) {
+			pending = l
+		} else if l != "" && len(rows) > 0 && !fedSkip.MatchString(l) {
+			text = append(text, l)
+		}
+	}
+	if pending != "" {
+		return nil, fmt.Errorf("could not read the row starting %.11s", pending)
+	}
+	flush()
+	if len(rows) == 0 {
+		return nil, errors.New("no transactions found")
+	}
+	prev, hasOpen := int64(0), false
+	if m := fedOpen.FindStringSubmatch(body); m != nil {
+		prev, _ = paise(m[1])
+		hasOpen = true
+	}
+	if !hasOpen { // a debit unless the narration says money came in
+		prev = rows[0].balance + rows[0].Paise
+		if t := strings.ToUpper(rows[0].Text); strings.Contains(t, "UPI IN") || strings.Contains(t, "DEPOSIT") || strings.Contains(t, "CR/") || strings.Contains(t, "INT.PD") {
+			prev = rows[0].balance - rows[0].Paise
+		}
+	}
+	return fedFinish(rows, prev, holder)
+}
+
+func fedFinish(rows []Row, open int64, holder string) ([]Row, error) {
+	if err := chain(rows, open); err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		r := &rows[i]
+		parts := strings.Split(r.Text, "/")
+		if strings.HasPrefix(strings.ToUpper(r.Text), "UPI") && len(parts) > 2 {
+			r.Name = strings.TrimSpace(parts[2])
+			r.UPI = strings.ToLower(upiRe.FindString(r.Text))
+		}
+		r.Ref = refRe.FindString(r.Text)
+		t := strings.ToUpper(r.Text)
+		switch {
+		case strings.HasPrefix(t, "ATM") || strings.Contains(t, "CASH WDL"):
+			r.Name, r.Type = "ATM", "atm"
+		case isSelf(r.Name, holder):
+			r.Type = "transfer"
+		case r.Credit && (strings.Contains(t, "REFUND") || strings.Contains(t, "REVERSAL")):
 			r.Type = "refund"
 		case r.Credit:
 			r.Type = "income"

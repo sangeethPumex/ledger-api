@@ -1,6 +1,7 @@
 package statements
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -26,7 +27,7 @@ func RegisterRoutes(mux *http.ServeMux, c *Controller, auth func(http.Handler) h
 	mux.Handle("POST /statements/import", auth(http.HandlerFunc(c.Import)))
 }
 
-// Import takes a multipart form: account_id, one or more "files", an optional PDF "password", and apply=true to save.
+// Import takes a multipart form: account_id, one or more "files", an optional PDF "password", optional "edits" (JSON, row id to corrections), and apply=true to save.
 // Without apply it only reports what would be added.
 func (c *Controller) Import(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxUpload)
@@ -70,7 +71,14 @@ func (c *Controller) Import(w http.ResponseWriter, r *http.Request) {
 		}
 		files[i] = File{filepath.Base(h.Filename), data}
 	}
-	rep, err := c.svc.Import(r.Context(), account, files, r.FormValue("password"), r.FormValue("apply") == "true")
+	var edits map[string]Edit
+	if v := r.FormValue("edits"); v != "" {
+		if err := json.Unmarshal([]byte(v), &edits); err != nil {
+			httpx.Err(w, http.StatusBadRequest, "the corrections could not be read")
+			return
+		}
+	}
+	rep, err := c.svc.Import(r.Context(), account, files, r.FormValue("password"), r.FormValue("apply") == "true", edits)
 	var input ErrInput
 	switch {
 	case errors.As(err, &input):

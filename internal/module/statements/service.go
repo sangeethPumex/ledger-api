@@ -52,6 +52,7 @@ type FileResult struct {
 
 // NewRow is a statement row the app does not have yet.
 type NewRow struct {
+	ID        string `json:"id"`
 	Date      string `json:"date"`
 	Name      string `json:"name"`
 	Narration string `json:"narration"`
@@ -136,7 +137,7 @@ func match(rows []entry, recorded []transactions.Transaction) {
 
 // Import reads the statements of one account and, with apply, adds the rows that are not recorded yet. Nothing is changed
 // or removed. If any file cannot be read, nothing is added.
-func (s *Service) Import(ctx context.Context, accountID bson.ObjectID, files []File, password string, apply bool) (*Report, error) {
+func (s *Service) Import(ctx context.Context, accountID bson.ObjectID, files []File, password string, apply bool, edits map[string]Edit) (*Report, error) {
 	accs, err := s.accounts.Raw(ctx)
 	if err != nil {
 		return nil, err
@@ -148,7 +149,7 @@ func (s *Service) Import(ctx context.Context, accountID bson.ObjectID, files []F
 	acc := accs[i]
 	formats := formatsFor(acc.Bank)
 	if formats == nil {
-		return nil, ErrInput("statements can be imported for HDFC, Kotak and Union Bank accounts only")
+		return nil, ErrInput("statements can be imported for HDFC, Kotak, Federal and Union Bank accounts only")
 	}
 
 	rep := &Report{Files: []FileResult{}, Add: []NewRow{}}
@@ -220,6 +221,16 @@ func (s *Service) Import(ctx context.Context, accountID bson.ObjectID, files []F
 			rep.AlreadyThere++
 			continue
 		}
+		id := r.rawID.Hex()
+		if e, ok := edits[id]; ok {
+			if e.Skip {
+				continue
+			}
+			var err error
+			if r.Row, err = e.apply(r.Row); err != nil {
+				return nil, err
+			}
+		}
 		dir := direction(r.Credit)
 		t := transactions.Transaction{
 			ID: bson.NewObjectID(), RawID: r.rawID, Type: r.Type, AmountPaise: r.Paise, Direction: dir,
@@ -241,7 +252,7 @@ func (s *Service) Import(ctx context.Context, accountID bson.ObjectID, files []F
 		if r.Date.Before(acc.OpeningAt) {
 			rep.BeforeOpening++
 		}
-		rep.Add = append(rep.Add, NewRow{Date: r.Date.Format("2006-01-02"), Name: r.Name, Narration: r.Text, Type: t.Type, Direction: dir, Paise: r.Paise, Known: t.VendorID != nil})
+		rep.Add = append(rep.Add, NewRow{ID: id, Date: r.Date.Format("2006-01-02"), Name: r.Name, Narration: r.Text, Type: t.Type, Direction: dir, Paise: r.Paise, Known: t.VendorID != nil})
 		docs = append(docs, t)
 		// Every transaction has a raw message. Upsert: one may be left over from a transaction deleted since.
 		messages = append(messages, mongo.NewReplaceOneModel().SetFilter(bson.M{"_id": r.rawID}).SetUpsert(true).SetReplacement(bson.M{

@@ -45,6 +45,14 @@ Opening Balance - 1,000.00
 UPI-630812345678 50.00 650.00
 Account Summary
 `
+	federalText = `Federal Bank Account Statement
+Opening Balance 1,000.00
+Date Value Date Particulars Tran Type Tran ID Withdrawals Deposits Balance
+03-NOV-2026 03-NOV-2026 UPI OUT/630712345678/RAVI/ravi@oksbi/Rent TFR S1 400.00 600.00
+04-NOV-2026 04-NOV-2026 UPI IN/630812345678/JANE DOE/jane@fbl/self
+TFR S2 50.00 650.00
+05-NOV-2026 05-NOV-2026 ATM WDL 1234 CASH 100.00 550.00
+`
 	unionText = `01-11-2026 S1 UPIAB/630712345678/DR/ASHA/UBIN/asha@ybl 100.00(Dr) 900.00(Cr)
 02-11-2026 S2 UPIAB/630712345678/REV/999/UBIN/x 100.00(Cr) 1,000.00(Cr)
 03-11-2026 S3 NEFT salary 5,000.00(Cr) 6,000.00(Cr)
@@ -64,6 +72,7 @@ func TestParseLayouts(t *testing.T) {
 		{"HDFC Bank", hdfcAppText, "HDFC app", "03-11 expense debit 25000 ASHA STORES\n04-11 atm debit 100000 ATM\n05-11 transfer credit 70000 JANE DOE"},
 		{"HDFC Bank", hdfcNetText, "HDFC net banking", "03-11 expense debit 25000 ASHA STORES\n04-11 income credit 10000 HDFC Bank interest"},
 		{"Kotak Bank", kotakText, "Kotak", "03-11 expense debit 40000 RAVI\n04-11 transfer credit 5000 JANE DOE"},
+		{"Federal Bank", federalText, "Federal Bank", "03-11 expense debit 40000 RAVI\n04-11 transfer credit 5000 JANE DOE\n05-11 atm debit 10000 ATM"},
 		{"Union Bank of India", unionText, "Union Bank", "01-11 expense debit 10000 ASHA\n02-11 refund credit 10000 ASHA\n03-11 income credit 500000 "},
 	} {
 		p := read(context.Background(), []byte(strings.ReplaceAll(c.text, "\n", "\r\n")), formatsFor(c.bank), "", "Jane Doe")
@@ -194,5 +203,18 @@ func TestReadPDF(t *testing.T) {
 	}
 	if p = read(context.Background(), []byte("%PDF-1.4 broken"), formatsFor("union"), "", ""); p.err == nil {
 		t.Error("a broken PDF was accepted")
+	}
+}
+
+func TestEditOverlay(t *testing.T) {
+	r := Row{Date: time.Date(2026, 11, 3, 0, 0, 0, 0, ist.Loc), Name: "RAVI", Type: "expense", Paise: 100}
+	got, err := Edit{Name: " Ravi K ", Type: "emi", Paise: 250, Direction: "credit", Date: "2026-11-01"}.apply(r)
+	if err != nil || got.Name != "Ravi K" || got.Type != "emi" || got.Paise != 250 || !got.Credit || got.Date.Day() != 1 {
+		t.Fatalf("%+v %v", got, err)
+	}
+	for _, e := range []Edit{{Type: "bogus"}, {Direction: "up"}, {Date: "x"}, {Paise: -1}, {Date: "2999-01-01"}} {
+		if _, err := e.apply(r); err == nil {
+			t.Errorf("%+v was accepted", e)
+		}
 	}
 }
