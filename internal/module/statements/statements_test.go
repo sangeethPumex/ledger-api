@@ -45,13 +45,24 @@ Opening Balance - 1,000.00
 UPI-630812345678 50.00 650.00
 Account Summary
 `
-	federalText = `Federal Bank Account Statement
-Opening Balance 1,000.00
-Date Value Date Particulars Tran Type Tran ID Withdrawals Deposits Balance
-03-NOV-2026 03-NOV-2026 UPI OUT/630712345678/RAVI/ravi@oksbi/Rent TFR S1 400.00 600.00
-04-NOV-2026 04-NOV-2026 UPI IN/630812345678/JANE DOE/jane@fbl/self
-TFR S2 50.00 650.00
-05-NOV-2026 05-NOV-2026 ATM WDL 1234 CASH 100.00 550.00
+	federalText = `Date Value Date Particulars
+Tran
+Type
+03-NOV-2026 03-NOV-2026
+10:35:36 AM
+UPIOUT/630712345678
+/ravi@oksbi/UPI/0000
+D 400 600
+03-NOV-2026 03-NOV-2026
+12:19:44 PM
+UPI IN/630812345678/jane.
+doe@fbl/UPI/0000
+C 50.5 650.5
+Page 2 of 2
+04-NOV-2026 04-NOV-2026
+07:28:47 PM
+CHRG/MOB ALERT/OCT26 D 1.78 648.72
+GRAND TOTAL 401.78 50.5
 `
 	unionText = `01-11-2026 S1 UPIAB/630712345678/DR/ASHA/UBIN/asha@ybl 100.00(Dr) 900.00(Cr)
 02-11-2026 S2 UPIAB/630712345678/REV/999/UBIN/x 100.00(Cr) 1,000.00(Cr)
@@ -72,7 +83,7 @@ func TestParseLayouts(t *testing.T) {
 		{"HDFC Bank", hdfcAppText, "HDFC app", "03-11 expense debit 25000 ASHA STORES\n04-11 atm debit 100000 ATM\n05-11 transfer credit 70000 JANE DOE"},
 		{"HDFC Bank", hdfcNetText, "HDFC net banking", "03-11 expense debit 25000 ASHA STORES\n04-11 income credit 10000 HDFC Bank interest"},
 		{"Kotak Bank", kotakText, "Kotak", "03-11 expense debit 40000 RAVI\n04-11 transfer credit 5000 JANE DOE"},
-		{"Federal Bank", federalText, "Federal Bank", "03-11 expense debit 40000 RAVI\n04-11 transfer credit 5000 JANE DOE\n05-11 atm debit 10000 ATM"},
+		{"Federal Bank", federalText, "Federal Bank", "03-11 expense debit 40000 ravi@oksbi\n03-11 income credit 5050 jane.doe@fbl\n04-11 expense debit 178 Federal Bank charges"},
 		{"Union Bank of India", unionText, "Union Bank", "01-11 expense debit 10000 ASHA\n02-11 refund credit 10000 ASHA\n03-11 income credit 500000 "},
 	} {
 		p := read(context.Background(), []byte(strings.ReplaceAll(c.text, "\n", "\r\n")), formatsFor(c.bank), "", "Jane Doe")
