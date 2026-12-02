@@ -15,6 +15,7 @@ type Edit struct {
 	Type      string `json:"type"`
 	Direction string `json:"direction"`
 	Paise     int64  `json:"paise"`
+	VendorID  string `json:"vendor_id"` // a vendor from the app's list, chosen by hand
 }
 
 var editTypes = map[string]bool{"expense": true, "income": true, "transfer": true, "card_bill_payment": true, "refund": true, "atm": true, "emi": true}

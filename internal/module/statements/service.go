@@ -60,14 +60,18 @@ type NewRow struct {
 	Direction string `json:"direction"`
 	Paise     int64  `json:"paise"`
 	Known     bool   `json:"known_vendor"`
+	VendorID  string `json:"vendor_id,omitempty"`
+	Exists    bool   `json:"exists"` // already recorded in the app
 }
 
 // Report is what was (or, without apply, would be) imported.
 type Report struct {
-	Applied      bool         `json:"applied"`
-	Files        []FileResult `json:"files"`
-	Add          []NewRow     `json:"add"`
-	AlreadyThere int          `json:"already_there"`
+	Applied bool         `json:"applied"`
+	Files   []FileResult `json:"files"`
+	Add     []NewRow     `json:"add"`
+	// All is every statement row in date order, the recorded ones included, so the whole statement can be checked.
+	All          []NewRow `json:"all"`
+	AlreadyThere int      `json:"already_there"`
 	// BeforeOpening counts new rows dated before the account's opening balance, which do not move the balance.
 	BeforeOpening int `json:"before_opening"`
 }
@@ -152,7 +156,7 @@ func (s *Service) Import(ctx context.Context, accountID bson.ObjectID, files []F
 		return nil, ErrInput("statements can be imported for HDFC, Kotak, Federal and Union Bank accounts only")
 	}
 
-	rep := &Report{Files: []FileResult{}, Add: []NewRow{}}
+	rep := &Report{Files: []FileResult{}, Add: []NewRow{}, All: []NewRow{}}
 	read := readAll(ctx, files, formats, password, s.holder)
 	failed := false
 	for i, p := range read {
@@ -217,19 +221,19 @@ func (s *Service) Import(ctx context.Context, accountID bson.ObjectID, files []F
 	var docs []transactions.Transaction
 	now := time.Now().UTC()
 	for _, r := range rows {
+		id := r.rawID.Hex()
 		if r.found {
 			rep.AlreadyThere++
+			rep.All = append(rep.All, NewRow{ID: id, Date: r.Date.Format("2006-01-02"), Name: r.Name, Narration: r.Text, Type: r.Type, Direction: direction(r.Credit), Paise: r.Paise, Exists: true})
 			continue
 		}
-		id := r.rawID.Hex()
-		if e, ok := edits[id]; ok {
-			if e.Skip {
-				continue
-			}
-			var err error
-			if r.Row, err = e.apply(r.Row); err != nil {
-				return nil, err
-			}
+		e := edits[id]
+		if e.Skip {
+			continue
+		}
+		var err error
+		if r.Row, err = e.apply(r.Row); err != nil {
+			return nil, err
 		}
 		dir := direction(r.Credit)
 		t := transactions.Transaction{
@@ -239,6 +243,13 @@ func (s *Service) Import(ctx context.Context, accountID bson.ObjectID, files []F
 		}
 		if v := vendors.MatchIn(vs, r.Name, r.Name, r.UPI, r.Text); v != nil {
 			t.VendorID, t.CategoryID = &v.ID, v.CategoryID
+		}
+		if e.VendorID != "" { // the person's pick beats the automatic match
+			i := slices.IndexFunc(vs, func(v vendors.Vendor) bool { return v.ID.Hex() == e.VendorID })
+			if i < 0 {
+				return nil, ErrInput("a chosen vendor no longer exists")
+			}
+			t.VendorID, t.CategoryID = &vs[i].ID, vs[i].CategoryID
 		}
 		// As with SMS: a vendor filed under Self Transfer settles the type.
 		for _, c := range cats {
@@ -252,7 +263,11 @@ func (s *Service) Import(ctx context.Context, accountID bson.ObjectID, files []F
 		if r.Date.Before(acc.OpeningAt) {
 			rep.BeforeOpening++
 		}
-		rep.Add = append(rep.Add, NewRow{ID: id, Date: r.Date.Format("2006-01-02"), Name: r.Name, Narration: r.Text, Type: t.Type, Direction: dir, Paise: r.Paise, Known: t.VendorID != nil})
+		n := NewRow{ID: id, Date: r.Date.Format("2006-01-02"), Name: r.Name, Narration: r.Text, Type: t.Type, Direction: dir, Paise: r.Paise, Known: t.VendorID != nil}
+		if t.VendorID != nil {
+			n.VendorID = t.VendorID.Hex()
+		}
+		rep.Add, rep.All = append(rep.Add, n), append(rep.All, n)
 		docs = append(docs, t)
 		// Every transaction has a raw message. Upsert: one may be left over from a transaction deleted since.
 		messages = append(messages, mongo.NewReplaceOneModel().SetFilter(bson.M{"_id": r.rawID}).SetUpsert(true).SetReplacement(bson.M{
