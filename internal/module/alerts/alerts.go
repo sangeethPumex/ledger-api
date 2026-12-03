@@ -1,5 +1,3 @@
-// Package alerts fires once when a stock price or a fund NAV crosses a level. Stocks are priced through the stocks quote cache
-// (one batched call for all symbols); funds through mfapi.in, one call per scheme code, cached for a while.
 package alerts
 
 import (
