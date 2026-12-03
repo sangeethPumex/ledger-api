@@ -1,10 +1,12 @@
 package transactions
 
 import (
+	"fmt"
+	"ledger-backend/internal/db"
 	"math"
 	"net/url"
-	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -27,68 +29,69 @@ type Filter struct {
 	Status string
 	Limit  int64
 	Skip   int64
-	// Sort overrides the default newest-first order; empty keeps it.
-	Sort bson.D
+	// Sort is an ORDER BY list that overrides the default newest-first order; empty keeps it. Never take it from a client unchecked.
+	Sort string
 }
 
-// Query is the Mongo filter for f. Pure.
-func (f Filter) Query() bson.M {
-	q := bson.M{}
+func (f Filter) order() string {
+	if f.Sort != "" {
+		return f.Sort
+	}
+	return "received_at DESC, occurred_at DESC, id DESC"
+}
+
+// Where is the SQL condition for f over ledger.transactions as userID, and its arguments. Pure.
+func (f Filter) Where(userID int64) (string, []any) {
+	conds, args := []string{"user_id = $1"}, []any{userID}
+	add := func(cond string, v any) {
+		args = append(args, v)
+		conds = append(conds, fmt.Sprintf(cond, len(args)))
+	}
 	if f.NeedsReview != nil {
-		q["needs_review"] = *f.NeedsReview
+		add("needs_review = $%d", *f.NeedsReview)
 	}
 	if f.AccountID != nil {
-		q["account_id"] = *f.AccountID
+		add("account_id = $%d", *f.AccountID)
 	}
 	if f.CardID != nil {
-		q["card_id"] = *f.CardID
+		add("card_id = $%d", *f.CardID)
 	}
 	if f.CategoryID != nil {
-		q["category_id"] = *f.CategoryID
+		add("category_id = $%d", *f.CategoryID)
 	}
 	if f.Q != "" {
-		re := bson.Regex{Pattern: regexp.QuoteMeta(f.Q), Options: "i"}
-		q["$or"] = bson.A{bson.M{"raw_vendor": re}, bson.M{"upi_id": re}}
+		add("(raw_vendor ILIKE $%[1]d OR upi_id ILIKE $%[1]d)", db.Like(f.Q))
 	}
 	if f.Type != "" {
-		q["type"] = f.Type
+		add("type = $%d", f.Type)
 	}
 	if f.Direction != "" {
-		q["direction"] = f.Direction
+		add("direction = $%d", f.Direction)
 	}
-	if !f.From.IsZero() || !f.To.IsZero() {
-		r := bson.M{}
-		if !f.From.IsZero() {
-			r["$gte"] = f.From.UTC()
-		}
-		if !f.To.IsZero() {
-			r["$lt"] = f.To.AddDate(0, 0, 1).UTC()
-		}
-		q["received_at"] = r
+	if !f.From.IsZero() {
+		add("received_at >= $%d", f.From.UTC())
 	}
-	if f.MinPaise > 0 || f.MaxPaise > 0 {
-		r := bson.M{}
-		if f.MinPaise > 0 {
-			r["$gte"] = f.MinPaise
-		}
-		if f.MaxPaise > 0 {
-			r["$lte"] = f.MaxPaise
-		}
-		q["amount_paise"] = r
+	if !f.To.IsZero() {
+		add("received_at < $%d", f.To.AddDate(0, 0, 1).UTC())
+	}
+	if f.MinPaise > 0 {
+		add("amount_paise >= $%d", f.MinPaise)
+	}
+	if f.MaxPaise > 0 {
+		add("amount_paise <= $%d", f.MaxPaise)
 	}
 	if f.Owed {
-		q["owed_paise"] = bson.M{"$gt": 0}
+		conds = append(conds, "owed_paise > 0")
 	}
-	uncategorised := bson.M{"category_id": bson.M{"$exists": false}}
 	switch f.Status {
 	case "review":
-		q["needs_review"] = true
+		conds = append(conds, "needs_review")
 	case "uncategorised":
-		q["category_id"] = bson.M{"$exists": false}
+		conds = append(conds, "category_id IS NULL")
 	case "attention":
-		q["$and"] = bson.A{bson.M{"$or": bson.A{bson.M{"needs_review": true}, uncategorised}}}
+		conds = append(conds, "(needs_review OR category_id IS NULL)")
 	}
-	return q
+	return strings.Join(conds, " AND "), args
 }
 
 // ParseFilter reads the list's query string; msg is non-empty (and safe to show) when a value is bad.

@@ -2,13 +2,13 @@ package cards
 
 import (
 	"errors"
+	"ledger-backend/internal/db"
 	"log"
 	"net/http"
 	"strconv"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"ledger-backend/internal/httpx"
 )
@@ -53,7 +53,7 @@ func (c *Controller) Create(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.As(err, &share):
 		httpx.Err(w, 400, share.Error())
-	case mongo.IsDuplicateKeyError(err):
+	case db.IsDuplicate(err):
 		httpx.Err(w, 409, "card exists")
 	case err != nil:
 		httpx.Err(w, 500, "could not create card")
@@ -92,9 +92,9 @@ func (c *Controller) Update(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
 	case errors.As(err, &share):
 		httpx.Err(w, 400, share.Error())
-	case err == mongo.ErrNoDocuments:
+	case err == db.ErrNotFound:
 		httpx.Err(w, 404, "card not found")
-	case mongo.IsDuplicateKeyError(err):
+	case db.IsDuplicate(err):
 		httpx.Err(w, 409, "card exists")
 	default:
 		httpx.Err(w, 500, "could not update card")
@@ -117,7 +117,7 @@ func (c *Controller) RecordPayment(w http.ResponseWriter, r *http.Request) {
 	}
 	p, err := c.svc.RecordPayment(r.Context(), id, req)
 	switch {
-	case err == mongo.ErrNoDocuments:
+	case err == db.ErrNotFound:
 		httpx.Err(w, 404, "card not found")
 	case err != nil:
 		log.Printf("cards: record payment: %v", err)
@@ -141,7 +141,7 @@ func (c *Controller) DeletePayment(w http.ResponseWriter, r *http.Request) {
 	switch err := c.svc.DeletePayment(r.Context(), id, pid); {
 	case err == nil:
 		w.WriteHeader(204)
-	case err == mongo.ErrNoDocuments:
+	case err == db.ErrNotFound:
 		httpx.Err(w, 404, "payment not found (only payments recorded by hand can be removed)")
 	default:
 		log.Printf("cards: delete payment: %v", err)

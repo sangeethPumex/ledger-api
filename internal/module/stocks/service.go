@@ -2,36 +2,29 @@ package stocks
 
 import (
 	"context"
+	"github.com/jackc/pgx/v5"
+	"ledger-backend/internal/db"
 	"log"
 	"sync/atomic"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 type Service struct {
-	col    *mongo.Collection
-	quotes *mongo.Collection
+	db     *db.DB
 	prices PriceProvider
 	// OnRefresh, when set, runs after new quotes are saved.
 	OnRefresh  func()
 	refreshing atomic.Bool // one background refresh at a time
 }
 
-func NewService(db *mongo.Database, prices PriceProvider) *Service {
-	return &Service{col: db.Collection(Collection), quotes: db.Collection(QuoteCollection), prices: prices}
-}
+func NewService(d *db.DB, prices PriceProvider) *Service { return &Service{db: d, prices: prices} }
 
 // Lots lists every purchase, oldest first.
 func (s *Service) Lots(ctx context.Context) ([]Lot, error) {
-	cur, err := s.col.Find(ctx, bson.D{}, options.Find().SetSort(bson.D{{Key: "buyDate", Value: 1}}))
-	if err != nil {
-		return nil, err
-	}
-	var out []Lot
-	return out, cur.All(ctx, &out)
+	return db.All[Lot](ctx, s.db, `SELECT id, symbol, quantity::float8 AS quantity, buy_price::float8 AS buy_price, coalesce(buy_date::text, '') AS buy_date, platform
+		FROM ledger.stocks WHERE user_id = $1 ORDER BY buy_date NULLS FIRST, id`, s.db.UserID)
 }
 
 // Quotes prices the symbols. Only missing or stale ones hit the provider, in one batch, and the call waits for it; if it
@@ -66,17 +59,15 @@ func (s *Service) quotesNow(ctx context.Context, symbols []string, now time.Time
 	return quotes, nil
 }
 
+// cached reads the saved quotes. Quotes are market data, so the table has no user.
 func (s *Service) cached(ctx context.Context, symbols []string) (map[string]Quote, error) {
 	quotes := map[string]Quote{}
 	if len(symbols) == 0 {
 		return quotes, nil
 	}
-	cur, err := s.quotes.Find(ctx, bson.M{"_id": bson.M{"$in": symbols}})
+	saved, err := db.All[Quote](ctx, s.db, `SELECT symbol, name, domain, domain_tried, price::float8 AS price, prev_close::float8 AS prev_close, fetched_at
+		FROM ledger.stock_quotes WHERE symbol = ANY($1)`, symbols)
 	if err != nil {
-		return nil, err
-	}
-	var saved []Quote
-	if err := cur.All(ctx, &saved); err != nil {
 		return nil, err
 	}
 	for _, q := range saved {
@@ -106,11 +97,13 @@ func (s *Service) fetch(ctx context.Context, need []string, quotes map[string]Qu
 	if err != nil {
 		log.Printf("quotes: %v (serving cache)", err)
 	}
+	b := &pgx.Batch{}
 	for sym, q := range got {
 		quotes[sym] = q
-		if _, err := s.quotes.ReplaceOne(ctx, bson.M{"_id": sym}, q, options.Replace().SetUpsert(true)); err != nil {
-			log.Printf("quote save %s: %v", sym, err)
-		}
+		queueQuote(b, sym, q)
+	}
+	if err := s.db.SendBatch(ctx, b).Close(); err != nil {
+		log.Printf("quote save: %v", err)
 	}
 	if len(got) > 0 && s.OnRefresh != nil {
 		s.OnRefresh()
@@ -147,24 +140,25 @@ func (s *Service) value(ctx context.Context, now time.Time, price func(context.C
 	return &p, nil
 }
 
+func queueQuote(b *pgx.Batch, symbol string, q Quote) {
+	b.Queue(`INSERT INTO ledger.stock_quotes (symbol, name, domain, domain_tried, price, prev_close, fetched_at) VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (symbol) DO UPDATE SET name = EXCLUDED.name, domain = EXCLUDED.domain, domain_tried = EXCLUDED.domain_tried,
+			price = EXCLUDED.price, prev_close = EXCLUDED.prev_close, fetched_at = EXCLUDED.fetched_at`,
+		symbol, q.Name, q.Domain, q.DomainTried, q.Price, q.PrevClose, q.FetchedAt)
+}
+
 func (s *Service) Create(ctx context.Context, in Input) (*Lot, error) {
 	l := &Lot{ID: bson.NewObjectID(), Symbol: in.Symbol, Quantity: in.Quantity, BuyPrice: in.BuyPrice, BuyDate: in.BuyDate, Platform: in.Platform}
-	_, err := s.col.InsertOne(ctx, l)
+	_, err := s.db.Exec(ctx, `INSERT INTO ledger.stocks (user_id, id, symbol, quantity, buy_price, buy_date, platform) VALUES ($1, $2, $3, $4, $5, nullif($6, '')::date, $7)`,
+		s.db.UserID, l.ID, l.Symbol, l.Quantity, l.BuyPrice, l.BuyDate, l.Platform)
 	return l, err
 }
 
 func (s *Service) Update(ctx context.Context, id bson.ObjectID, in Input) error {
-	r, err := s.col.UpdateByID(ctx, id, bson.M{"$set": bson.M{"symbol": in.Symbol, "quantity": in.Quantity, "buyPrice": in.BuyPrice, "buyDate": in.BuyDate, "platform": in.Platform}})
-	if err == nil && r.MatchedCount == 0 {
-		return mongo.ErrNoDocuments
-	}
-	return err
+	return s.db.One(ctx, `UPDATE ledger.stocks SET symbol = $3, quantity = $4, buy_price = $5, buy_date = nullif($6, '')::date, platform = $7
+		WHERE user_id = $1 AND id = $2`, s.db.UserID, id, in.Symbol, in.Quantity, in.BuyPrice, in.BuyDate, in.Platform)
 }
 
 func (s *Service) Delete(ctx context.Context, id bson.ObjectID) error {
-	r, err := s.col.DeleteOne(ctx, bson.M{"_id": id})
-	if err == nil && r.DeletedCount == 0 {
-		return mongo.ErrNoDocuments
-	}
-	return err
+	return s.db.One(ctx, `DELETE FROM ledger.stocks WHERE user_id = $1 AND id = $2`, s.db.UserID, id)
 }

@@ -3,11 +3,10 @@ package transactions
 import (
 	"errors"
 	"fmt"
+	"ledger-backend/internal/db"
 	"net/http"
 	"net/url"
 	"strings"
-
-	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"ledger-backend/internal/httpx"
 )
@@ -25,7 +24,7 @@ func (c *Controller) Reparse(w http.ResponseWriter, r *http.Request) {
 	switch err := c.svc.Parse(r.Context(), id); {
 	case err == nil:
 		w.WriteHeader(204)
-	case errors.Is(err, mongo.ErrNoDocuments):
+	case errors.Is(err, db.ErrNotFound):
 		httpx.Err(w, 404, "message not found")
 	default:
 		httpx.Err(w, 502, err.Error()) // the raw cause; parse's causes carry no message text
@@ -94,7 +93,7 @@ func (c *Controller) Search(w http.ResponseWriter, r *http.Request) {
 		httpx.Err(w, 400, msg)
 		return
 	}
-	if f.Sort, msg = req.SortBy(sortFields, nil); msg != "" {
+	if f.Sort, msg = req.SortBy(sortFields, ""); msg != "" {
 		httpx.Err(w, 400, msg)
 		return
 	}
@@ -124,7 +123,7 @@ func (c *Controller) Patch(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(204)
 	case errors.As(err, &bad):
 		httpx.Err(w, 400, bad.Error())
-	case errors.Is(err, mongo.ErrNoDocuments):
+	case errors.Is(err, db.ErrNotFound):
 		httpx.Err(w, 404, "transaction not found")
 	default:
 		httpx.Err(w, 500, "could not update transaction")
@@ -139,7 +138,7 @@ func (c *Controller) Delete(w http.ResponseWriter, r *http.Request) {
 	switch err := c.svc.Delete(r.Context(), id); {
 	case err == nil:
 		w.WriteHeader(204)
-	case errors.Is(err, mongo.ErrNoDocuments):
+	case errors.Is(err, db.ErrNotFound):
 		httpx.Err(w, 404, "transaction not found")
 	default:
 		httpx.Err(w, 500, "could not delete transaction")

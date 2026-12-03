@@ -1,11 +1,10 @@
 package stocks
 
 import (
+	"ledger-backend/internal/db"
 	"log"
 	"net/http"
 	"time"
-
-	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"ledger-backend/internal/httpx"
 )
@@ -45,7 +44,7 @@ func (c *Controller) Create(w http.ResponseWriter, r *http.Request) {
 // write runs a Update/Delete style call and maps its error.
 func write(w http.ResponseWriter, err error) {
 	switch {
-	case err == mongo.ErrNoDocuments:
+	case err == db.ErrNotFound:
 		httpx.Err(w, 404, "stock not found")
 	case err != nil:
 		log.Printf("stock write: %v", err)

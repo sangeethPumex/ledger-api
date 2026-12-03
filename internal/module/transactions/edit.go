@@ -2,6 +2,7 @@ package transactions
 
 import (
 	"context"
+	"ledger-backend/internal/module/vendors"
 	"strings"
 	"time"
 
@@ -29,7 +30,7 @@ type SourcePatch struct {
 
 // planEdit works out the update for the plain fields of t, and checks the edit against what depends on them: a card link, a split,
 // money owed back. Pure.
-func planEdit(t Transaction, e *EditPatch, now time.Time) (set, unset bson.M, err error) {
+func planEdit(t Transaction, e *EditPatch, now time.Time) (set, unset map[string]any, err error) {
 	e.Ref, e.Note = strings.TrimSpace(e.Ref), strings.TrimSpace(e.Note)
 	switch {
 	case !validTypes[e.Type]:
@@ -62,7 +63,7 @@ func planEdit(t Transaction, e *EditPatch, now time.Time) (set, unset bson.M, er
 	case t.OwedPaise > e.AmountPaise:
 		return nil, nil, ErrPatch("the amount cannot be less than what is owed back")
 	}
-	set, unset = bson.M{"type": e.Type, "direction": dir, "amount_paise": e.AmountPaise}, bson.M{}
+	set, unset = map[string]any{"type": e.Type, "direction": dir, "amount_paise": e.AmountPaise}, map[string]any{}
 	if e.OccurredAt != nil {
 		at := e.OccurredAt.UTC()
 		set["occurred_at"], set["received_at"] = at, at
@@ -116,66 +117,64 @@ func (s *Service) source(ctx context.Context, accountID, cardID string) (acc, ca
 }
 
 func (s *Service) edit(ctx context.Context, id bson.ObjectID, e EditPatch) error {
-	var t Transaction
-	if err := s.col.FindOne(ctx, bson.M{"_id": id}).Decode(&t); err != nil {
-		return err
-	}
-	set, unset, err := planEdit(t, &e, time.Now())
-	if err != nil {
-		return err
-	}
+	// Look-ups come first: the row stays locked only while it is planned and written.
+	var (
+		acc, card   *bson.ObjectID
+		bank, last4 string
+		name        string
+		vendor      *vendors.Vendor
+		err         error
+	)
 	if e.Source != nil {
-		if t.PaidCardID != nil && e.Source.CardID != "" {
-			return ErrPatch("a card cannot pay its own bill: pick an account")
-		}
-		acc, card, bank, last4, err := s.source(ctx, e.Source.AccountID, e.Source.CardID)
-		if err != nil {
+		if acc, card, bank, last4, err = s.source(ctx, e.Source.AccountID, e.Source.CardID); err != nil {
 			return err
-		}
-		for k, v := range map[string]any{"account_id": acc, "card_id": card, "bank": bank, "account_last4": last4} {
-			switch x := v.(type) {
-			case *bson.ObjectID:
-				if x != nil {
-					set[k] = *x
-					continue
-				}
-			case string:
-				if x != "" {
-					set[k] = x
-					continue
-				}
-			}
-			unset[k] = ""
 		}
 	}
 	if e.Vendor != nil {
-		name := strings.TrimSpace(*e.Vendor)
-		if len(name) > 100 {
+		if name = strings.TrimSpace(*e.Vendor); len(name) > 100 {
 			return ErrPatch("text is too long")
 		}
-		if name == "" {
-			unset["raw_vendor"], unset["vendor_id"] = "", ""
-		} else {
-			set["raw_vendor"] = name
-			v, err := s.vendors.Match(ctx, name, name, "", name)
-			if err != nil {
+		if name != "" {
+			if vendor, err = s.vendors.Match(ctx, name, name, "", name); err != nil {
 				return err
-			}
-			if v == nil {
-				unset["vendor_id"] = ""
-			} else {
-				// A known vendor settles the review, like a vendor change does; a category chosen by hand stays.
-				set["vendor_id"], set["needs_review"] = v.ID, false
-				unset["review_reason"] = ""
-				if !t.CategorySet && v.CategoryID != nil && t.PaidCardID == nil && len(t.Splits) == 0 {
-					set["category_id"] = *v.CategoryID
-				}
 			}
 		}
 	}
-	for k := range set {
-		delete(unset, k)
-	}
-	_, err = s.col.UpdateByID(ctx, id, bson.M{"$set": set, "$unset": unset})
-	return err
+	return s.change(ctx, id, func(t Transaction) (set, unset map[string]any, err error) {
+		if set, unset, err = planEdit(t, &e, time.Now()); err != nil {
+			return nil, nil, err
+		}
+		// An empty value goes back to the column default.
+		put := func(k, v string) {
+			if v == "" {
+				unset[k] = ""
+			} else {
+				set[k] = v
+			}
+		}
+		if e.Source != nil {
+			if t.PaidCardID != nil && e.Source.CardID != "" {
+				return nil, nil, ErrPatch("a card cannot pay its own bill: pick an account")
+			}
+			set["account_id"], set["card_id"] = acc, card // nil clears the link
+			put("bank", bank)
+			put("account_last4", last4)
+		}
+		switch {
+		case e.Vendor == nil:
+		case name == "":
+			unset["raw_vendor"], unset["vendor_id"] = "", ""
+		case vendor == nil:
+			set["raw_vendor"] = name
+			unset["vendor_id"] = ""
+		default:
+			// A known vendor settles the review, like a vendor change does; a category chosen by hand stays.
+			set["raw_vendor"], set["vendor_id"], set["needs_review"] = name, vendor.ID, false
+			unset["review_reason"] = ""
+			if !t.CategorySet && vendor.CategoryID != nil && t.PaidCardID == nil && len(t.Splits) == 0 {
+				set["category_id"] = *vendor.CategoryID
+			}
+		}
+		return set, unset, nil
+	})
 }

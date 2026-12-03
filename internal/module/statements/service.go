@@ -4,13 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"ledger-backend/internal/db"
 	"slices"
 	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"ledger-backend/internal/ist"
 	"ledger-backend/internal/module/accounts"
@@ -28,15 +29,15 @@ type ErrInput string
 func (e ErrInput) Error() string { return string(e) }
 
 type Service struct {
-	db         *mongo.Database
+	db         *db.DB
 	accounts   *accounts.Service
 	vendors    *vendors.Service
 	categories *categories.Service
 	holder     string
 }
 
-func NewService(db *mongo.Database, a *accounts.Service, v *vendors.Service, c *categories.Service, holder string) *Service {
-	return &Service{db: db, accounts: a, vendors: v, categories: c, holder: holder}
+func NewService(d *db.DB, a *accounts.Service, v *vendors.Service, c *categories.Service, holder string) *Service {
+	return &Service{db: d, accounts: a, vendors: v, categories: c, holder: holder}
 }
 
 // FileResult is what was read from one file.
@@ -192,19 +193,13 @@ func (s *Service) Import(ctx context.Context, accountID bson.ObjectID, files []F
 	for i, r := range rows {
 		ids[i] = r.rawID
 	}
-	// Recorded for this account around the statement's dates, plus anything imported before whose date was edited since.
-	window := bson.M{"$gte": rows[0].Date.AddDate(0, 0, -3).UTC(), "$lt": rows[len(rows)-1].Date.AddDate(0, 0, 4).UTC()}
-	owner := bson.A{bson.M{"account_id": acc.ID}}
-	if acc.Last4 != "" { // parsed before the account existed, and never linked
-		owner = append(owner, bson.M{"account_last4": acc.Last4, "account_id": nil, "card_id": nil})
-	}
-	txs := s.db.Collection(transactions.Collection)
-	cur, err := txs.Find(ctx, bson.M{"$or": bson.A{bson.M{"$or": owner, "occurred_at": window}, bson.M{"raw_id": bson.M{"$in": ids}}}})
+	// Recorded for this account around the statement's dates, plus anything imported before whose date was edited since. The second
+	// half of the account test finds payments parsed before the account existed and never linked.
+	recorded, err := db.All[transactions.Transaction](ctx, s.db, `SELECT `+transactions.Columns+` FROM ledger.transactions t
+		WHERE user_id = $1 AND (raw_id = ANY($6) OR occurred_at >= $4 AND occurred_at < $5
+			AND (account_id = $2 OR $3 <> '' AND account_last4 = $3 AND account_id IS NULL AND card_id IS NULL))`,
+		s.db.UserID, acc.ID, acc.Last4, rows[0].Date.AddDate(0, 0, -3).UTC(), rows[len(rows)-1].Date.AddDate(0, 0, 4).UTC(), ids)
 	if err != nil {
-		return nil, err
-	}
-	var recorded []transactions.Transaction
-	if err := cur.All(ctx, &recorded); err != nil {
 		return nil, err
 	}
 	match(rows, recorded)
@@ -217,8 +212,8 @@ func (s *Service) Import(ctx context.Context, accountID bson.ObjectID, files []F
 	if err != nil {
 		return nil, err
 	}
-	var messages []mongo.WriteModel
 	var docs []transactions.Transaction
+	var messages []string // the stand-in raw message of each of docs
 	now := time.Now().UTC()
 	for _, r := range rows {
 		id := r.rawID.Hex()
@@ -269,11 +264,7 @@ func (s *Service) Import(ctx context.Context, accountID bson.ObjectID, files []F
 		}
 		rep.Add, rep.All = append(rep.Add, n), append(rep.All, n)
 		docs = append(docs, t)
-		// Every transaction has a raw message. Upsert: one may be left over from a transaction deleted since.
-		messages = append(messages, mongo.NewReplaceOneModel().SetFilter(bson.M{"_id": r.rawID}).SetUpsert(true).SetReplacement(bson.M{
-			"_id": r.rawID, "message": fmt.Sprintf("STATEMENT %s %s %d %s", r.Date.Format("2006-01-02"), r.Text, r.Paise, dir),
-			"received_at": t.ReceivedAt, "status": raw_transactions.StatusParsed,
-		}))
+		messages = append(messages, fmt.Sprintf("STATEMENT %s %s %d %s", r.Date.Format("2006-01-02"), r.Text, r.Paise, dir))
 	}
 	if !apply || len(docs) == 0 {
 		return rep, nil
@@ -285,22 +276,22 @@ func (s *Service) Import(ctx context.Context, accountID bson.ObjectID, files []F
 	return rep, nil
 }
 
-// write stores everything or nothing.
-func (s *Service) write(ctx context.Context, messages []mongo.WriteModel, docs []transactions.Transaction) error {
-	sess, err := s.db.Client().StartSession()
-	if err != nil {
-		return err
-	}
-	defer sess.EndSession(ctx)
-	_, err = sess.WithTransaction(ctx, func(ctx context.Context) (any, error) {
-		if _, err := s.db.Collection(raw_transactions.Collection).BulkWrite(ctx, messages, options.BulkWrite()); err != nil {
-			return nil, err
+// write stores everything or nothing, in one database transaction and one round trip.
+func (s *Service) write(ctx context.Context, messages []string, docs []transactions.Transaction) error {
+	clash := ErrInput("some of these rows were just imported: preview again")
+	return s.db.Tx(ctx, func(tx pgx.Tx) error {
+		b := &pgx.Batch{}
+		for i := range docs {
+			t := &docs[i]
+			// Every transaction has a raw message; one may be left over from a transaction deleted since.
+			raw_transactions.QueueParsed(b, s.db.UserID, t.RawID, messages[i], t.ReceivedAt)
+			transactions.Queue(b, s.db.UserID, t).Exec(func(tag pgconn.CommandTag) error {
+				if tag.RowsAffected() == 0 { // the same row went in between the check and the write
+					return clash
+				}
+				return nil
+			})
 		}
-		_, err := s.db.Collection(transactions.Collection).InsertMany(ctx, docs)
-		return nil, err
+		return tx.SendBatch(ctx, b).Close()
 	})
-	if mongo.IsDuplicateKeyError(err) { // the same rows went in between the check and the write
-		return ErrInput("some of these rows were just imported: preview again")
-	}
-	return err
 }

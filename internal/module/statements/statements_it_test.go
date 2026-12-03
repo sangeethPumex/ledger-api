@@ -2,56 +2,35 @@ package statements
 
 import (
 	"context"
-	"os"
+	"ledger-backend/internal/db/dbtest"
 	"testing"
-	"time"
-
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"ledger-backend/internal/module/accounts"
 	"ledger-backend/internal/module/categories"
-	"ledger-backend/internal/module/transactions"
 	"ledger-backend/internal/module/vendors"
 )
 
-// Needs a real MongoDB replica set (for the transaction), e.g. MONGODB_TEST_URI=mongodb://localhost:27017/?replicaSet=rs0. Skipped otherwise.
+// Needs DATABASE_TEST_URL.
 func TestImportTwice(t *testing.T) {
-	uri := os.Getenv("MONGODB_TEST_URI")
-	if uri == "" {
-		t.Skip("MONGODB_TEST_URI not set")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	client, err := mongo.Connect(options.Client().ApplyURI(uri))
-	if err != nil {
-		t.Fatal(err)
-	}
-	db := client.Database("catalyst_statements_test")
-	defer db.Drop(context.Background())
+	d, ctx := dbtest.New(t), context.Background()
 	must := func(err error) {
+		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	// the unique index that stops a row going in twice
-	txs := db.Collection(transactions.Collection)
-	_, err = txs.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{Key: "raw_id", Value: 1}}, Options: options.Index().SetUnique(true)})
+	acc, err := accounts.NewService(ctx, d)
 	must(err)
-	acc, err := accounts.NewService(ctx, db)
-	must(err)
-	ven, err := vendors.NewService(ctx, db)
-	must(err)
-	cat, err := categories.NewService(ctx, db)
+	ven := vendors.NewService(d)
+	cat, err := categories.NewService(ctx, d)
 	must(err)
 	a, err := acc.Create(ctx, accounts.Account{Name: "k", Bank: "Kotak Bank", Last4: "9959"})
 	must(err)
-	s := NewService(db, acc, ven, cat, "Jane Doe")
+	s := NewService(d, acc, ven, cat, "Jane Doe")
 	files := []File{{"k.txt", []byte(kotakText)}}
-	count := func() int64 {
-		n, err := txs.CountDocuments(ctx, bson.M{})
-		must(err)
+	count := func() (n int64) {
+		t.Helper()
+		must(d.QueryRow(ctx, `SELECT count(*) FROM ledger.transactions WHERE user_id = $1`, d.UserID).Scan(&n))
 		return n
 	}
 
@@ -71,8 +50,7 @@ func TestImportTwice(t *testing.T) {
 		t.Fatalf("again: there %d, add %d, stored %d", rep.AlreadyThere, len(rep.Add), count())
 	}
 	// A deleted transaction comes back, over the raw message it left behind.
-	_, err = txs.DeleteOne(ctx, bson.M{})
-	must(err)
+	must(d.One(ctx, `DELETE FROM ledger.transactions WHERE user_id = $1 AND id = (SELECT min(id) FROM ledger.transactions WHERE user_id = $1)`, d.UserID))
 	rep, err = s.Import(ctx, a.ID, files, "", true, nil)
 	must(err)
 	if len(rep.Add) != 1 || count() != 2 {

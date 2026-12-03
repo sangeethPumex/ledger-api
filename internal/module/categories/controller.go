@@ -4,9 +4,7 @@ import (
 	"net/http"
 	"strings"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-
+	"ledger-backend/internal/db"
 	"ledger-backend/internal/httpx"
 )
 
@@ -32,7 +30,7 @@ func (c *Controller) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	cat, err := c.svc.Create(r.Context(), req.Name, req.Icon)
 	switch {
-	case mongo.IsDuplicateKeyError(err):
+	case db.IsDuplicate(err):
 		httpx.Err(w, 409, "category exists")
 	case err != nil:
 		httpx.Err(w, 500, "could not create category")
@@ -50,7 +48,7 @@ func (c *Controller) List(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, 200, cats)
 }
 
-var sortFields = map[string]string{"name": "name", "created": "_id"}
+var sortFields = map[string]string{"name": "lower(name)", "created": "id"}
 
 // Search is the Categories page's list: POST {page, limit, search, sort:{field,dir}}. sort.field is name | created.
 func (c *Controller) Search(w http.ResponseWriter, r *http.Request) {
@@ -62,7 +60,7 @@ func (c *Controller) Search(w http.ResponseWriter, r *http.Request) {
 		httpx.Err(w, 400, msg)
 		return
 	}
-	sort, msg := req.SortBy(sortFields, bson.D{{Key: "name", Value: 1}, {Key: "_id", Value: 1}})
+	sort, msg := req.SortBy(sortFields, "lower(name), id")
 	if msg != "" {
 		httpx.Err(w, 400, msg)
 		return
@@ -101,9 +99,9 @@ func (c *Controller) Update(w http.ResponseWriter, r *http.Request) {
 	switch err := c.svc.Update(r.Context(), id, req.Name, req.Icon); {
 	case err == nil:
 		w.WriteHeader(204)
-	case err == mongo.ErrNoDocuments:
+	case err == db.ErrNotFound:
 		httpx.Err(w, 404, "category not found")
-	case mongo.IsDuplicateKeyError(err):
+	case db.IsDuplicate(err):
 		httpx.Err(w, 409, "category exists")
 	default:
 		httpx.Err(w, 500, "could not update category")

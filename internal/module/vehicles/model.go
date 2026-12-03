@@ -15,10 +15,8 @@ import (
 )
 
 const (
-	Collection    = "vehicles"
-	LogCollection = "vehicle_logs"
-	day           = "2006-01-02"
-	maxPaise      = 10_000_000_000 // sanity cap (10 crore rupees), as for transactions
+	day      = "2006-01-02"
+	maxPaise = 10_000_000_000 // sanity cap (10 crore rupees), as for transactions
 )
 
 var (
@@ -34,65 +32,65 @@ var (
 
 // Dates are stored as YYYY-MM-DD strings (IST), so they sort and group by month as plain text.
 type Insurance struct {
-	Type         string `bson:"type,omitempty" json:"type,omitempty"` // see insuranceTypes
-	Insurer      string `bson:"insurer,omitempty" json:"insurer,omitempty"`
-	PolicyNo     string `bson:"policy_no,omitempty" json:"policy_no,omitempty"`
-	Expires      string `bson:"expires,omitempty" json:"expires,omitempty"`
-	PremiumPaise int64  `bson:"premium_paise,omitempty" json:"premium_paise,omitempty"`
-	IDVPaise     int64  `bson:"idv_paise,omitempty" json:"idv_paise,omitempty"` // insured declared value
+	Type         string `json:"type,omitempty"` // see insuranceTypes
+	Insurer      string `json:"insurer,omitempty"`
+	PolicyNo     string `json:"policy_no,omitempty"`
+	Expires      string `json:"expires,omitempty"`
+	PremiumPaise int64  `json:"premium_paise,omitempty"`
+	IDVPaise     int64  `json:"idv_paise,omitempty"` // insured declared value
 }
 
 // Doc is a file in the bucket: a policy, the RC, a PUC certificate, a bill.
 type Doc struct {
-	ID   bson.ObjectID `bson:"_id" json:"id"`
-	Kind string        `bson:"kind" json:"kind"`
-	Name string        `bson:"name" json:"name"`
-	Key  string        `bson:"key" json:"-"`
-	Type string        `bson:"type" json:"type"`
-	Size int64         `bson:"size" json:"size"`
-	At   time.Time     `bson:"at" json:"at"`
+	ID   bson.ObjectID `db:"id" json:"id"`
+	Kind string        `db:"kind" json:"kind"`
+	Name string        `db:"name" json:"name"`
+	Key  string        `db:"object_key" json:"-"`
+	Type string        `db:"content_type" json:"type"`
+	Size int64         `db:"size_bytes" json:"size"`
+	At   time.Time     `db:"uploaded_at" json:"at"`
 }
 
 type Vehicle struct {
-	ID            bson.ObjectID `bson:"_id" json:"id"`
-	Kind          string        `bson:"kind" json:"kind"`
-	Name          string        `bson:"name" json:"name"`
-	Make          string        `bson:"make,omitempty" json:"make,omitempty"`
-	Model         string        `bson:"model,omitempty" json:"model,omitempty"`
-	Year          int           `bson:"year,omitempty" json:"year,omitempty"`
-	Plate         string        `bson:"plate" json:"plate"`
-	Fuel          string        `bson:"fuel" json:"fuel"`
-	TankLitres    float64       `bson:"tank_litres,omitempty" json:"tank_litres,omitempty"`
-	ClaimedKmpl   float64       `bson:"claimed_kmpl,omitempty" json:"claimed_kmpl,omitempty"` // the maker's figure, to compare with real mileage
-	OdometerKm    int           `bson:"odometer_km,omitempty" json:"odometer_km,omitempty"`   // the reading when it was added
-	Insurance     Insurance     `bson:"insurance" json:"insurance"`
-	PUCExpires    string        `bson:"puc_expires,omitempty" json:"puc_expires,omitempty"`
-	ServiceKm     int           `bson:"service_km,omitempty" json:"service_km,omitempty"` // service every N km
-	ServiceMonths int           `bson:"service_months,omitempty" json:"service_months,omitempty"`
+	ID            bson.ObjectID `db:"id" json:"id"`
+	Kind          string        `db:"kind" json:"kind"`
+	Name          string        `db:"name" json:"name"`
+	Make          string        `db:"make" json:"make,omitempty"`
+	Model         string        `db:"model" json:"model,omitempty"`
+	Year          int           `db:"year" json:"year,omitempty"`
+	Plate         string        `db:"plate" json:"plate"`
+	Fuel          string        `db:"fuel" json:"fuel"`
+	TankLitres    float64       `db:"tank_litres" json:"tank_litres,omitempty"`
+	ClaimedKmpl   float64       `db:"claimed_kmpl" json:"claimed_kmpl,omitempty"` // the maker's figure, to compare with real mileage
+	OdometerKm    int           `db:"odometer_km" json:"odometer_km,omitempty"`   // the reading when it was added
+	Insurance     Insurance     `db:"insurance" json:"insurance"`
+	PUCExpires    string        `db:"puc_expires" json:"puc_expires,omitempty"`
+	ServiceKm     int           `db:"service_km" json:"service_km,omitempty"` // service every N km
+	ServiceMonths int           `db:"service_months" json:"service_months,omitempty"`
 	// BoughtOn anchors the maker's service schedule until a service is logged; ServicePlanned is a date the user booked, which wins.
-	BoughtOn       string    `bson:"bought_on,omitempty" json:"bought_on,omitempty"`
-	ServicePlanned string    `bson:"service_planned,omitempty" json:"service_planned,omitempty"`
-	Photo          string    `bson:"photo,omitempty" json:"photo,omitempty"` // bucket key; also busts the browser cache when it changes
-	Docs           []Doc     `bson:"docs" json:"docs"`
-	Reminded       []string  `bson:"reminded,omitempty" json:"-"` // reminder pushes already sent, see stage
-	CreatedAt      time.Time `bson:"created_at" json:"created_at"`
+	BoughtOn       string    `db:"bought_on" json:"bought_on,omitempty"`
+	ServicePlanned string    `db:"service_planned" json:"service_planned,omitempty"`
+	Photo          string    `db:"photo" json:"photo,omitempty"` // bucket key; also busts the browser cache when it changes
+	Docs           []Doc     `db:"-" json:"docs"`
+	Reminded       []string  `db:"reminded" json:"-"` // reminder pushes already sent, see stage
+	CreatedAt      time.Time `db:"created_at" json:"created_at"`
 }
 
 type Log struct {
-	ID          bson.ObjectID  `bson:"_id" json:"id"`
-	VehicleID   bson.ObjectID  `bson:"vehicle_id" json:"vehicle_id"`
-	Kind        string         `bson:"kind" json:"kind"`
-	Date        string         `bson:"date" json:"date"`
-	OdometerKm  int            `bson:"odometer_km,omitempty" json:"odometer_km,omitempty"`
-	AmountPaise int64          `bson:"amount_paise" json:"amount_paise"`
-	Litres      float64        `bson:"litres,omitempty" json:"litres,omitempty"` // kWh for an electric
-	FullTank    bool           `bson:"full_tank,omitempty" json:"full_tank,omitempty"`
-	Place       string         `bson:"place,omitempty" json:"place,omitempty"` // pump, garage, or a trip's destination
-	From        string         `bson:"from,omitempty" json:"from,omitempty"`   // a trip's start
-	TripKm      int            `bson:"trip_km,omitempty" json:"trip_km,omitempty"`
-	Note        string         `bson:"note,omitempty" json:"note,omitempty"`
-	TxnID       *bson.ObjectID `bson:"txn_id,omitempty" json:"txn_id,omitempty"` // the bank SMS this came from
-	CreatedAt   time.Time      `bson:"created_at" json:"created_at"`
+	ID          bson.ObjectID  `db:"id" json:"id"`
+	VehicleID   bson.ObjectID  `db:"vehicle_id" json:"vehicle_id"`
+	Kind        string         `db:"kind" json:"kind"`
+	Date        string         `db:"day" json:"date"`
+	OdometerKm  int            `db:"odometer_km" json:"odometer_km,omitempty"`
+	AmountPaise int64          `db:"amount_paise" json:"amount_paise"`
+	Litres      float64        `db:"litres" json:"litres,omitempty"` // kWh for an electric
+	FullTank    bool           `db:"full_tank" json:"full_tank,omitempty"`
+	Place       string         `db:"place" json:"place,omitempty"`     // pump, garage, or a trip's destination
+	From        string         `db:"from_place" json:"from,omitempty"` // a trip's start
+	TripKm      int            `db:"trip_km" json:"trip_km,omitempty"`
+	Note        string         `db:"note" json:"note,omitempty"`
+	TxnID       *bson.ObjectID `db:"transaction_id" json:"txn_id,omitempty"` // the bank SMS this came from
+	CreatedAt   time.Time      `db:"created_at" json:"created_at"`
 }
 
 type VehicleInput struct {

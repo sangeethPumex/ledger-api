@@ -18,10 +18,10 @@ const (
 )
 
 type RawTransaction struct {
-	ID         bson.ObjectID `bson:"_id" json:"id"`
-	User       string        `bson:"user,omitempty" json:"user,omitempty"` // who sent it; absent on messages from before users existed
-	Message    string        `bson:"message" json:"message"`
-	ReceivedAt time.Time     `bson:"received_at" json:"received_at"`
-	Status     string        `bson:"status" json:"status"`
-	FailReason string        `bson:"fail_reason,omitempty" json:"fail_reason,omitempty"`
+	ID         bson.ObjectID `db:"id" json:"id"`
+	User       string        `json:"user,omitempty" db:"-"` // who sent it; absent on messages from before users existed
+	Message    string        `db:"message" json:"message"`
+	ReceivedAt time.Time     `db:"received_at" json:"received_at"`
+	Status     string        `db:"status" json:"status"`
+	FailReason string        `db:"fail_reason" json:"fail_reason,omitempty"`
 }

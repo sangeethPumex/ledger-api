@@ -3,31 +3,30 @@ package insights
 
 import (
 	"context"
+	"ledger-backend/internal/db"
 	"log"
 	"net/http"
 	"os"
 	"strconv"
 	"time"
 
-	"go.mongodb.org/mongo-driver/v2/mongo"
 	"golang.org/x/sync/errgroup"
 
 	"ledger-backend/internal/httpx"
 )
 
 type Service struct {
-	txs  *mongo.Collection // owned by the transactions module; read only
-	cats *mongo.Collection // owned by the categories module; read only
+	db *db.DB
 
 	inflationPct float64 // yearly, from INFLATION_PCT; 6 when unset or invalid
 }
 
-func NewService(db *mongo.Database) *Service {
+func NewService(d *db.DB) *Service {
 	pct, err := strconv.ParseFloat(os.Getenv("INFLATION_PCT"), 64)
 	if err != nil || pct < 0 {
 		pct = 6
 	}
-	return &Service{txs: db.Collection("transactions"), cats: db.Collection("categories"), inflationPct: pct}
+	return &Service{db: d, inflationPct: pct}
 }
 
 type Overview struct {

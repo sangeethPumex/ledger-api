@@ -1,11 +1,10 @@
 package portfolio
 
 import (
+	"ledger-backend/internal/db"
 	"log"
 	"net/http"
 	"time"
-
-	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"ledger-backend/internal/httpx"
 )
@@ -42,7 +41,7 @@ func (c *Controller) ClearTarget(w http.ResponseWriter, r *http.Request) {
 
 func (c *Controller) done(w http.ResponseWriter, err error) {
 	switch {
-	case err == mongo.ErrNoDocuments:
+	case err == db.ErrNotFound:
 		httpx.Err(w, 404, "entry not found")
 	case err != nil:
 		log.Printf("portfolio write: %v", err)

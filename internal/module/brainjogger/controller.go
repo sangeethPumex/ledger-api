@@ -2,10 +2,9 @@ package brainjogger
 
 import (
 	"errors"
+	"ledger-backend/internal/db"
 	"log"
 	"net/http"
-
-	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"ledger-backend/internal/httpx"
 )
@@ -145,7 +144,7 @@ func done(w http.ResponseWriter, err error, verb string) {
 	switch {
 	case err == nil:
 		w.WriteHeader(204)
-	case errors.Is(err, mongo.ErrNoDocuments):
+	case errors.Is(err, db.ErrNotFound):
 		httpx.Err(w, 404, "not found")
 	default:
 		httpx.Err(w, 500, "could not "+verb)

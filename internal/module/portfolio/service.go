@@ -2,11 +2,11 @@ package portfolio
 
 import (
 	"context"
+	"errors"
+	"ledger-backend/internal/db"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"golang.org/x/sync/errgroup"
 
 	"ledger-backend/internal/module/accounts"
@@ -15,20 +15,14 @@ import (
 )
 
 type Service struct {
+	db       *db.DB
 	funds    *funds.Service
 	stocks   *stocks.Service
 	accounts *accounts.Service
-	settings *mongo.Collection // the target mix, one document
-	income   *mongo.Collection
-	txs      *mongo.Collection // owned by transactions; read only, for credits the bank SMS already reported
 }
 
-const targetKey = "target"
-
-func NewService(ctx context.Context, db *mongo.Database, f *funds.Service, st *stocks.Service, a *accounts.Service) (*Service, error) {
-	s := &Service{f, st, a, db.Collection("portfolio_settings"), db.Collection("income"), db.Collection("transactions")}
-	_, err := s.income.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{Key: "date", Value: -1}}})
-	return s, err
+func NewService(d *db.DB, f *funds.Service, st *stocks.Service, a *accounts.Service) *Service {
+	return &Service{d, f, st, a}
 }
 
 // Overview is everything the portfolio page shows, from one read of each source, fetched concurrently.
@@ -70,87 +64,71 @@ func (s *Service) Overview(ctx context.Context, now time.Time) (*Overview, error
 
 // Target is the saved mix, nil when none was set.
 func (s *Service) Target(ctx context.Context) (*Target, error) {
-	var t Target
-	err := s.settings.FindOne(ctx, bson.M{"_id": targetKey}).Decode(&t)
-	if err == mongo.ErrNoDocuments {
+	t, err := db.Get[Target](ctx, s.db, `SELECT equity::float8 AS equity, debt::float8 AS debt, gold::float8 AS gold, cash::float8 AS cash
+		FROM ledger.portfolio_targets WHERE user_id = $1`, s.db.UserID)
+	if errors.Is(err, db.ErrNotFound) {
 		return nil, nil
 	}
-	return &t, err
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
 }
 
 // SetTarget saves the mix; nil removes it.
 func (s *Service) SetTarget(ctx context.Context, t *Target) error {
 	if t == nil {
-		_, err := s.settings.DeleteOne(ctx, bson.M{"_id": targetKey})
+		_, err := s.db.Exec(ctx, `DELETE FROM ledger.portfolio_targets WHERE user_id = $1`, s.db.UserID)
 		return err
 	}
-	_, err := s.settings.ReplaceOne(ctx, bson.M{"_id": targetKey}, t, options.Replace().SetUpsert(true))
+	_, err := s.db.Exec(ctx, `INSERT INTO ledger.portfolio_targets (user_id, equity, debt, gold, cash) VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (user_id) DO UPDATE SET equity = EXCLUDED.equity, debt = EXCLUDED.debt, gold = EXCLUDED.gold, cash = EXCLUDED.cash`,
+		s.db.UserID, t.Equity, t.Debt, t.Gold, t.Cash)
 	return err
 }
 
 // creditRe matches the SMS narrations of a dividend or interest credit.
-const creditRe = "dividend|interest|int\\.? ?(pd|paid|cr)"
+const creditRe = `dividend|interest|int\.? ?(pd|paid|cr)`
 
 // Income reads typed entries and matching income SMS from the start of last financial year. Both are summed in the database by month;
 // only the 50 latest typed entries travel. A credit you both typed and received as an SMS counts twice, so type only what no SMS reports.
 func (s *Service) Income(ctx context.Context, now time.Time) (*Income, error) {
 	from := fyStart(now).AddDate(-1, 0, 0)
 	var (
-		manual, sms []row
-		entries     []Entry
-		g, gctx     = errgroup.WithContext(ctx)
+		rows    []row
+		entries []Entry
+		g, gctx = errgroup.WithContext(ctx)
 	)
-	all := func(dst any) func(*mongo.Cursor, error) error {
-		return func(cur *mongo.Cursor, err error) error {
-			if err != nil {
-				return err
-			}
-			return cur.All(gctx, dst)
-		}
-	}
-	g.Go(func() error {
-		return all(&manual)(s.income.Aggregate(gctx, mongo.Pipeline{
-			{{Key: "$match", Value: bson.M{"date": bson.M{"$gte": from.Format("2006-01-02")}}}},
-			{{Key: "$group", Value: bson.M{"_id": bson.M{"ym": bson.M{"$substrBytes": bson.A{"$date", 0, 7}}, "kind": "$kind"}, "total": bson.M{"$sum": "$amount"}}}},
-			{{Key: "$project", Value: bson.M{"_id": 0, "ym": "$_id.ym", "kind": "$_id.kind", "total": 1}}},
-		}))
+	g.Go(func() (err error) {
+		rows, err = db.All[row](gctx, s.db, `
+			SELECT to_char(day, 'YYYY-MM') AS ym, kind, sum(amount_paise) / 100.0 AS total
+			FROM ledger.income WHERE user_id = $1 AND day >= $2::text::date GROUP BY 1, 2
+			UNION ALL
+			SELECT to_char(occurred_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM'),
+				CASE WHEN raw_vendor ~* 'dividend' THEN 'dividend' ELSE 'interest' END, sum(amount_paise) / 100.0
+			FROM ledger.transactions WHERE user_id = $1 AND type = 'income' AND occurred_at >= $3 AND raw_vendor ~* $4 GROUP BY 1, 2`,
+			s.db.UserID, from.Format("2006-01-02"), from, creditRe)
+		return err
 	})
-	g.Go(func() error {
-		return all(&sms)(s.txs.Aggregate(gctx, mongo.Pipeline{
-			{{Key: "$match", Value: bson.M{"type": "income", "occurred_at": bson.M{"$gte": from}, "raw_vendor": bson.M{"$regex": creditRe, "$options": "i"}}}},
-			{{Key: "$group", Value: bson.M{
-				"_id": bson.M{
-					"ym":   bson.M{"$dateToString": bson.M{"format": "%Y-%m", "date": "$occurred_at", "timezone": "+05:30"}},
-					"kind": bson.M{"$cond": bson.A{bson.M{"$regexMatch": bson.M{"input": "$raw_vendor", "regex": "dividend", "options": "i"}}, "dividend", "interest"}},
-				},
-				"total": bson.M{"$sum": "$amount_paise"},
-			}}},
-			{{Key: "$project", Value: bson.M{"_id": 0, "ym": "$_id.ym", "kind": "$_id.kind", "total": bson.M{"$divide": bson.A{"$total", 100}}}}},
-		}))
-	})
-	g.Go(func() error {
-		return all(&entries)(s.income.Find(gctx, bson.D{}, options.Find().SetSort(bson.D{{Key: "date", Value: -1}}).SetLimit(50)))
+	g.Go(func() (err error) {
+		entries, err = db.All[Entry](gctx, s.db, `SELECT id, day::text AS day, kind, source, amount_paise / 100.0 AS amount
+			FROM ledger.income WHERE user_id = $1 ORDER BY ledger.income.day DESC, id DESC LIMIT 50`, s.db.UserID)
+		return err
 	})
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
-	in := Summarize(append(manual, sms...), entries, now)
-	if in.Entries == nil {
-		in.Entries = []Entry{}
-	}
+	in := Summarize(rows, entries, now)
 	return &in, nil
 }
 
 func (s *Service) AddEntry(ctx context.Context, in EntryInput) (*Entry, error) {
 	e := &Entry{ID: bson.NewObjectID(), Date: in.Date, Kind: in.Kind, Source: in.Source, Amount: in.Amount}
-	_, err := s.income.InsertOne(ctx, e)
+	_, err := s.db.Exec(ctx, `INSERT INTO ledger.income (user_id, id, day, kind, source, amount_paise) VALUES ($1, $2, $3::text::date, $4, $5, round($6::numeric * 100))`,
+		s.db.UserID, e.ID, e.Date, e.Kind, e.Source, e.Amount)
 	return e, err
 }
 
 func (s *Service) DeleteEntry(ctx context.Context, id bson.ObjectID) error {
-	r, err := s.income.DeleteOne(ctx, bson.M{"_id": id})
-	if err == nil && r.DeletedCount == 0 {
-		return mongo.ErrNoDocuments
-	}
-	return err
+	return s.db.One(ctx, `DELETE FROM ledger.income WHERE user_id = $1 AND id = $2`, s.db.UserID, id)
 }

@@ -2,11 +2,10 @@ package copilot
 
 import (
 	"errors"
+	"ledger-backend/internal/db"
 	"log"
 	"net/http"
 	"time"
-
-	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"ledger-backend/internal/httpx"
 )
@@ -159,7 +158,7 @@ func reply(w http.ResponseWriter, err error, what string) {
 	switch {
 	case err == nil:
 		w.WriteHeader(204)
-	case errors.Is(err, mongo.ErrNoDocuments):
+	case errors.Is(err, db.ErrNotFound):
 		httpx.Err(w, 404, what+" not found")
 	default:
 		log.Printf("copilot: %s: %v", what, err)

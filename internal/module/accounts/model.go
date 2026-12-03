@@ -25,17 +25,17 @@ func CleanBank(s string) string {
 
 // Account is a bank account. Balance = opening balance + transactions on or after OpeningAt.
 type Account struct {
-	ID                  bson.ObjectID `bson:"_id" json:"id"`
-	Name                string        `bson:"name" json:"name"`
-	Bank                string        `bson:"bank" json:"bank"`
-	Last4               string        `bson:"last4" json:"last4"`
-	OpeningBalancePaise int64         `bson:"opening_balance_paise" json:"opening_balance_paise"`
-	OpeningAt           time.Time     `bson:"opening_at" json:"opening_at"`
-	CreatedAt           time.Time     `bson:"created_at" json:"created_at"`
+	ID                  bson.ObjectID `json:"id" db:"id"`
+	Name                string        `json:"name" db:"name"`
+	Bank                string        `json:"bank" db:"bank"`
+	Last4               string        `json:"last4" db:"last4"`
+	OpeningBalancePaise int64         `json:"opening_balance_paise" db:"opening_balance_paise"`
+	OpeningAt           time.Time     `json:"opening_at" db:"opening_at"`
+	CreatedAt           time.Time     `json:"created_at" db:"created_at"`
 }
 
 // View is an Account with its computed balance.
 type View struct {
-	Account      `bson:",inline"`
+	Account
 	BalancePaise int64 `json:"balance_paise"`
 }

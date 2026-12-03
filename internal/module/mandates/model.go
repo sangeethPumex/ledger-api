@@ -19,15 +19,15 @@ const Collection = "mandates"
 var frequencies = map[string]int{"monthly": 1, "quarterly": 3, "yearly": 12, "one-off": 0}
 
 type Mandate struct {
-	ID          bson.ObjectID            `bson:"_id" json:"id"`
-	Name        string                   `bson:"name" json:"name"`
-	AmountPaise int64                    `bson:"amount_paise" json:"amount_paise"`
-	Frequency   string                   `bson:"frequency" json:"frequency"`
-	NextDue     time.Time                `bson:"next_due" json:"-"` // IST midnight of a due date; recurring ones roll forward from it
-	AccountID   *bson.ObjectID           `bson:"account_id,omitempty" json:"account_id,omitempty"`
-	CategoryID  *bson.ObjectID           `bson:"category_id,omitempty" json:"category_id,omitempty"`
-	CreatedAt   time.Time                `bson:"created_at" json:"created_at"`
-	Paid        map[string]bson.ObjectID `bson:"paid,omitempty" json:"-"` // due date (YYYY-MM-DD) -> transaction the user linked as that payment
+	ID          bson.ObjectID            `json:"id" db:"id"`
+	Name        string                   `json:"name" db:"name"`
+	AmountPaise int64                    `json:"amount_paise" db:"amount_paise"`
+	Frequency   string                   `json:"frequency" db:"frequency"`
+	NextDue     time.Time                `json:"-" db:"next_due"` // IST midnight of a due date; recurring ones roll forward from it
+	AccountID   *bson.ObjectID           `json:"account_id,omitempty" db:"account_id"`
+	CategoryID  *bson.ObjectID           `json:"category_id,omitempty" db:"category_id"`
+	CreatedAt   time.Time                `json:"created_at" db:"created_at"`
+	Paid        map[string]bson.ObjectID `json:"-" db:"paid"` // due date (YYYY-MM-DD) -> transaction the user linked as that payment
 }
 
 // graceDays is how far past its due date a payment is still checked; older misses drop off the list.

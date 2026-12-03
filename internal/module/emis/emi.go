@@ -16,53 +16,53 @@ const Collection = "emis"
 // Amounts are rupees as typed by the user.
 
 type Payment struct {
-	ID        string  `json:"id" bson:"id"`
-	Date      string  `json:"date" bson:"date"`
-	Kind      string  `json:"kind" bson:"kind"` // emi | extra
-	Amount    float64 `json:"amount" bson:"amount"`
-	Principal float64 `json:"principal" bson:"principal"`
-	Interest  float64 `json:"interest" bson:"interest"`
-	Fees      float64 `json:"fees" bson:"fees"`
-	Reduced   float64 `json:"reduced" bson:"reduced"` // how much the balance fell
+	ID        string  `json:"id" db:"id"`
+	Date      string  `json:"date" db:"date"`
+	Kind      string  `json:"kind" db:"kind"` // emi | extra
+	Amount    float64 `json:"amount" db:"amount"`
+	Principal float64 `json:"principal" db:"principal"`
+	Interest  float64 `json:"interest" db:"interest"`
+	Fees      float64 `json:"fees" db:"fees"`
+	Reduced   float64 `json:"reduced" db:"reduced"` // how much the balance fell
 }
 
 // Emi is one obligation. Kind is loan, purchase or card. Balance (outstanding principal, amount left, or card balance) is optional:
 // without it the amount left is Amount x instalments left.
 type Emi struct {
-	ID       bson.ObjectID  `json:"id" bson:"_id"`
-	Name     string         `json:"name" bson:"name"`
-	Kind     string         `json:"kind" bson:"kind"`
-	Amount   float64        `json:"amount" bson:"amount"`
-	DueDay   int            `json:"dueDay" bson:"dueDay"`
-	Total    int            `json:"total" bson:"total"`
-	Paid     int            `json:"paid" bson:"paid"`
-	Rate     *float64       `json:"rate,omitempty" bson:"rate,omitempty"`
-	Balance  *float64       `json:"balance,omitempty" bson:"balance,omitempty"`
-	Original *float64       `json:"original,omitempty" bson:"original,omitempty"`
-	CardID   *bson.ObjectID `json:"cardId,omitempty" bson:"cardId,omitempty"` // the credit card this was converted from or charged to
-	Payments []Payment      `json:"payments,omitempty" bson:"payments,omitempty"`
+	ID       bson.ObjectID  `json:"id" db:"id"`
+	Name     string         `json:"name" db:"name"`
+	Kind     string         `json:"kind" db:"kind"`
+	Amount   float64        `json:"amount" db:"amount"`
+	DueDay   int            `json:"dueDay" db:"due_day"`
+	Total    int            `json:"total" db:"total"`
+	Paid     int            `json:"paid" db:"paid"`
+	Rate     *float64       `json:"rate,omitempty" db:"rate"`
+	Balance  *float64       `json:"balance,omitempty" db:"balance"`
+	Original *float64       `json:"original,omitempty" db:"original"`
+	CardID   *bson.ObjectID `json:"cardId,omitempty" db:"card_id"` // the credit card this was converted from or charged to
+	Payments []Payment      `json:"payments,omitempty" db:"payments"`
 	// RateType is "variable" (the lender can reset Rate; the EMI stays and the tenure moves) or "fixed". Rates lists past rates, oldest first.
-	RateType string       `json:"rateType,omitempty" bson:"rateType,omitempty"`
-	Rates    []RateChange `json:"rates,omitempty" bson:"rates,omitempty"`
+	RateType string       `json:"rateType,omitempty" db:"rate_type"`
+	Rates    []RateChange `json:"rates,omitempty" db:"rates"`
 	// Ledger is the lender's statement, one row per billing period. Served by the schedule route only.
-	Ledger []Period `json:"-" bson:"ledger,omitempty"`
+	Ledger []Period `json:"-" db:"ledger"`
 }
 
 // RateChange is a rate that took effect on From (yyyy-mm-dd; empty for the loan's start).
 type RateChange struct {
-	From string  `json:"from" bson:"from"`
-	Rate float64 `json:"rate" bson:"rate"`
+	From string  `json:"from" db:"from"`
+	Rate float64 `json:"rate" db:"rate"`
 }
 
 // Period is one statement row. Interest is charged on the balance for the days in the period; Principal = EMI + Extra - Interest.
 type Period struct {
-	From      string  `json:"from" bson:"from"`
-	To        string  `json:"to" bson:"to"`
-	Interest  float64 `json:"interest" bson:"interest"`
-	EMI       float64 `json:"emi" bson:"emi"`
-	Extra     float64 `json:"extra" bson:"extra"`
-	Principal float64 `json:"principal" bson:"principal"`
-	Closing   float64 `json:"closing" bson:"closing"`
+	From      string  `json:"from" db:"from"`
+	To        string  `json:"to" db:"to"`
+	Interest  float64 `json:"interest" db:"interest"`
+	EMI       float64 `json:"emi" db:"emi"`
+	Extra     float64 `json:"extra" db:"extra"`
+	Principal float64 `json:"principal" db:"principal"`
+	Closing   float64 `json:"closing" db:"closing"`
 }
 
 // Input is what a client may set; payments change only through the payment routes.

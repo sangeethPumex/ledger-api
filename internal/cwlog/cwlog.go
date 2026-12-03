@@ -1,5 +1,5 @@
 // Package cwlog ships the server's logs to one CloudWatch log group as JSON events:
-// "log" (every log line), "request", "outbound", "mongo", "worker" and "runtime". Streams are weekly.
+// "log" (every log line), "request", "outbound", "postgres", "worker" and "runtime". Streams are weekly.
 // Until Setup is given a group, every function here does nothing.
 package cwlog
 

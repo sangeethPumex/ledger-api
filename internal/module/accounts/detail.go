@@ -7,23 +7,22 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"ledger-backend/internal/db"
 	"ledger-backend/internal/ist"
 )
 
 // flow is the part of a transaction the account page needs. The transactions package imports this one, so it cannot be used here.
 type flow struct {
-	Type        string         `bson:"type"`
-	Direction   string         `bson:"direction"`
-	AmountPaise int64          `bson:"amount_paise"`
-	OccurredAt  time.Time      `bson:"occurred_at"`
-	ReceivedAt  time.Time      `bson:"received_at"`
-	RawVendor   string         `bson:"raw_vendor"`
-	UPIID       string         `bson:"upi_id"`
-	CategoryID  *bson.ObjectID `bson:"category_id"`
-	NeedsReview bool           `bson:"needs_review"`
+	Type        string         `db:"type"`
+	Direction   string         `db:"direction"`
+	AmountPaise int64          `db:"amount_paise"`
+	OccurredAt  time.Time      `db:"occurred_at"`
+	ReceivedAt  time.Time      `db:"received_at"`
+	RawVendor   string         `db:"raw_vendor"`
+	UPIID       string         `db:"upi_id"`
+	CategoryID  *bson.ObjectID `db:"category_id"`
+	NeedsReview bool           `db:"needs_review"`
 }
 
 // at is when the money moved: the SMS arrival time, falling back to the date written in it.
@@ -84,11 +83,11 @@ type CategoryTotal struct {
 
 // LinkedSip is a SIP that debits this account.
 type LinkedSip struct {
-	Name   string  `json:"name"`
-	Amount float64 `json:"amount"` // rupees, as in the funds module
-	Day    int     `json:"day"`
-	InDays int     `json:"inDays"`
-	Genius bool    `json:"genius,omitempty"`
+	Name   string  `json:"name" db:"name"`
+	Amount float64 `json:"amount" db:"amount"` // rupees, as in the funds module
+	Day    int     `json:"day" db:"day"`
+	InDays int     `json:"inDays" db:"-"`
+	Genius bool    `json:"genius,omitempty" db:"genius"`
 }
 
 // Detail is everything the account page shows besides the transaction list.
@@ -201,7 +200,7 @@ func SpendByCategory(flows []flow, since time.Time) []CategoryTotal {
 	return out
 }
 
-// Detail builds the account page's figures. mongo.ErrNoDocuments when there is no such account.
+// Detail builds the account page's figures. db.ErrNotFound when there is no such account.
 func (s *Service) Detail(ctx context.Context, id bson.ObjectID, now time.Time) (*Detail, error) {
 	views, err := s.List(ctx)
 	if err != nil {
@@ -214,15 +213,12 @@ func (s *Service) Detail(ctx context.Context, id bson.ObjectID, now time.Time) (
 		}
 	}
 	if v == nil {
-		return nil, mongo.ErrNoDocuments
+		return nil, db.ErrNotFound
 	}
-	cur, err := s.txs.Find(ctx, bson.M{"account_id": id, "$expr": bson.M{"$gte": bson.A{bson.M{"$ifNull": bson.A{"$received_at", "$occurred_at"}}, v.OpeningAt}}},
-		options.Find().SetSort(bson.D{{Key: "received_at", Value: -1}}).SetLimit(20000))
+	flows, err := db.All[flow](ctx, s.db, `SELECT type, direction, amount_paise, occurred_at, received_at, raw_vendor, upi_id, category_id, needs_review
+		FROM ledger.transactions WHERE user_id = $1 AND account_id = $2 AND received_at >= $3 ORDER BY received_at DESC LIMIT 20000`,
+		s.db.UserID, id, v.OpeningAt)
 	if err != nil {
-		return nil, err
-	}
-	var flows []flow
-	if err := cur.All(ctx, &flows); err != nil {
 		return nil, err
 	}
 
@@ -248,45 +244,17 @@ func (s *Service) Detail(ctx context.Context, id bson.ObjectID, now time.Time) (
 
 // linkedSips reads the funds module's data: live SIPs that debit this account, standalone ones and the Genius basket's.
 func (s *Service) linkedSips(ctx context.Context, id bson.ObjectID, now time.Time) ([]LinkedSip, error) {
-	hex := id.Hex()
-	live := func(status string) bool { return status == "" || status == "active" }
-	out := []LinkedSip{}
-
-	cur, err := s.funds.Find(ctx, bson.M{"accountId": hex, "membership": bson.M{"$ne": "Genius"}, "status": bson.M{"$ne": "exited"}, "sip": bson.M{"$exists": true}})
+	out, err := db.All[LinkedSip](ctx, s.db, `SELECT name, sip_amount_paise / 100.0 AS amount, coalesce(sip_day, 0) AS day, false AS genius
+		FROM ledger.funds WHERE user_id = $1 AND account_id = $2 AND membership <> 'Genius' AND status <> 'exited'
+			AND sip_amount_paise IS NOT NULL AND sip_status IN ('', 'active')
+		UNION ALL
+		SELECT 'Genius basket', amount_paise / 100.0, day, true FROM ledger.genius_sips
+		WHERE user_id = $1 AND account_id = $2 AND amount_paise > 0 AND status IN ('', 'active')`, s.db.UserID, id)
 	if err != nil {
 		return nil, err
 	}
-	var fs []struct {
-		Name string `bson:"name"`
-		Sip  struct {
-			Amount float64 `bson:"amount"`
-			Day    int     `bson:"day"`
-			Status string  `bson:"status"`
-		} `bson:"sip"`
-	}
-	if err := cur.All(ctx, &fs); err != nil {
-		return nil, err
-	}
-	for _, f := range fs {
-		if live(f.Sip.Status) {
-			out = append(out, LinkedSip{Name: f.Name, Amount: f.Sip.Amount, Day: f.Sip.Day, InDays: ist.DaysUntil(f.Sip.Day, now)})
-		}
-	}
-
-	var g struct {
-		Sip struct {
-			Amount    float64 `bson:"amount"`
-			Day       int     `bson:"day"`
-			Status    string  `bson:"status"`
-			AccountID string  `bson:"accountId"`
-		} `bson:"sip"`
-	}
-	switch err := s.fundSettings.FindOne(ctx, bson.M{"_id": "genius"}).Decode(&g); {
-	case err == mongo.ErrNoDocuments:
-	case err != nil:
-		return nil, err
-	case g.Sip.AccountID == hex && g.Sip.Amount > 0 && live(g.Sip.Status):
-		out = append(out, LinkedSip{Name: "Genius basket", Amount: g.Sip.Amount, Day: g.Sip.Day, InDays: ist.DaysUntil(g.Sip.Day, now), Genius: true})
+	for i := range out {
+		out[i].InDays = ist.DaysUntil(out[i].Day, now)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].InDays < out[j].InDays })
 	return out, nil

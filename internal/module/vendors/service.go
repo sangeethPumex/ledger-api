@@ -3,32 +3,29 @@ package vendors
 import (
 	"context"
 	"errors"
-	"regexp"
+	"fmt"
+	"slices"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"ledger-backend/internal/db"
 )
 
 var ErrInvalid = errors.New("invalid vendor")
 
 type Service struct {
-	col *mongo.Collection
-	txs *mongo.Collection // owned by the transactions module; unlinked when a vendor is deleted
+	db *db.DB
 	// OnChange runs after any write that can change how transactions resolve.
 	OnChange func(ctx context.Context)
 }
 
-func NewService(ctx context.Context, db *mongo.Database) (*Service, error) {
-	col := db.Collection(Collection)
-	// Sparse + omitempty aliases: a given alias can belong to only one vendor.
-	_, err := col.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		{Keys: bson.D{{Key: "name", Value: 1}}, Options: options.Index().SetUnique(true)},
-		{Keys: bson.D{{Key: "aliases", Value: 1}}, Options: options.Index().SetUnique(true).SetSparse(true)},
-	})
-	return &Service{col: col, txs: db.Collection("transactions")}, err
-}
+func NewService(d *db.DB) *Service { return &Service{db: d} }
+
+// cols reads a vendor with its aliases in the order they were added.
+const cols = `id, name, category_id, ARRAY(SELECT a.alias FROM ledger.vendor_aliases a
+	WHERE a.user_id = v.user_id AND a.vendor_id = v.id ORDER BY a.position) AS aliases`
 
 func (s *Service) changed(ctx context.Context) {
 	if s.OnChange != nil {
@@ -39,11 +36,20 @@ func (s *Service) changed(ctx context.Context) {
 func cleanAliases(in []string) []string {
 	out := []string{}
 	for _, a := range in {
-		if a = Normalize(a); a != "" {
+		if a = Normalize(a); a != "" && !slices.Contains(out, a) {
 			out = append(out, a)
 		}
 	}
 	return out
+}
+
+// addAliases appends the ones the vendor lacks. An alias another vendor holds breaks the unique rule.
+func addAliases(ctx context.Context, tx pgx.Tx, userID int64, id bson.ObjectID, aliases []string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO ledger.vendor_aliases (user_id, vendor_id, alias, position)
+		SELECT $1, $2::text, a, n + coalesce((SELECT max(position) FROM ledger.vendor_aliases WHERE user_id = $1 AND vendor_id = $2::text), 0)
+		FROM unnest($3::text[]) WITH ORDINALITY u(a, n)
+		WHERE NOT EXISTS (SELECT 1 FROM ledger.vendor_aliases WHERE user_id = $1 AND vendor_id = $2::text AND alias = a)`, userID, id, aliases)
+	return err
 }
 
 func (s *Service) Create(ctx context.Context, name string, cat *bson.ObjectID, aliases []string) (*Vendor, error) {
@@ -51,7 +57,16 @@ func (s *Service) Create(ctx context.Context, name string, cat *bson.ObjectID, a
 	if v.Name == "" {
 		return nil, ErrInvalid
 	}
-	if _, err := s.col.InsertOne(ctx, v); err != nil {
+	err := s.db.Tx(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `INSERT INTO ledger.vendors (user_id, id, name, category_id) VALUES ($1, $2, $3, $4)`, s.db.UserID, v.ID, v.Name, cat); err != nil {
+			return err
+		}
+		return addAliases(ctx, tx, s.db.UserID, v.ID, v.Aliases)
+	})
+	if db.IsMissingRef(err) {
+		return nil, ErrInvalid // no such category
+	}
+	if err != nil {
 		return nil, err
 	}
 	s.changed(ctx)
@@ -60,26 +75,35 @@ func (s *Service) Create(ctx context.Context, name string, cat *bson.ObjectID, a
 
 // Update changes whichever of name, category and aliases are non-nil. Aliases replace the whole list.
 func (s *Service) Update(ctx context.Context, id bson.ObjectID, name *string, cat *bson.ObjectID, aliases *[]string) error {
-	set := bson.M{}
 	if name != nil {
 		n := strings.TrimSpace(*name)
 		if n == "" {
 			return ErrInvalid
 		}
-		set["name"] = n
+		name = &n
 	}
-	if cat != nil {
-		set["category_id"] = *cat
-	}
-	if aliases != nil {
-		set["aliases"] = cleanAliases(*aliases)
-	}
-	if len(set) == 0 {
+	if name == nil && cat == nil && aliases == nil {
 		return ErrInvalid
 	}
-	res, err := s.col.UpdateByID(ctx, id, bson.M{"$set": set})
-	if err == nil && res.MatchedCount == 0 {
-		err = mongo.ErrNoDocuments
+	err := s.db.Tx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE ledger.vendors SET name = coalesce($3, name), category_id = coalesce($4, category_id) WHERE user_id = $1 AND id = $2`,
+			s.db.UserID, id, name, cat)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return db.ErrNotFound
+		}
+		if aliases == nil {
+			return nil
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM ledger.vendor_aliases WHERE user_id = $1 AND vendor_id = $2`, s.db.UserID, id); err != nil {
+			return err
+		}
+		return addAliases(ctx, tx, s.db.UserID, id, cleanAliases(*aliases))
+	})
+	if db.IsMissingRef(err) {
+		return ErrInvalid
 	}
 	if err == nil {
 		s.changed(ctx)
@@ -89,53 +113,50 @@ func (s *Service) Update(ctx context.Context, id bson.ObjectID, name *string, ca
 
 // Delete removes a vendor. Its transactions go back to review, unless another vendor still matches them.
 func (s *Service) Delete(ctx context.Context, id bson.ObjectID) error {
-	res, err := s.col.DeleteOne(ctx, bson.M{"_id": id})
-	if err != nil {
+	err := s.db.Tx(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `UPDATE ledger.transactions SET vendor_id = NULL, category_id = NULL, needs_review = true, review_reason = 'unknown_vendor'
+			WHERE user_id = $1 AND vendor_id = $2`, s.db.UserID, id); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `DELETE FROM ledger.vendors WHERE user_id = $1 AND id = $2`, s.db.UserID, id)
+		if err == nil && tag.RowsAffected() == 0 {
+			return db.ErrNotFound
+		}
 		return err
+	})
+	if err == nil {
+		s.changed(ctx)
 	}
-	if res.DeletedCount == 0 {
-		return mongo.ErrNoDocuments
-	}
-	if _, err := s.txs.UpdateMany(ctx, bson.M{"vendor_id": id}, bson.M{
-		"$set":   bson.M{"needs_review": true, "review_reason": "unknown_vendor"},
-		"$unset": bson.M{"vendor_id": "", "category_id": ""},
-	}); err != nil {
-		return err
-	}
-	s.changed(ctx)
-	return nil
+	return err
 }
 
 // Merge folds vendor `from` into `into` ("SWIGGY" into "Swiggy Instamart"): its transactions move over, and its name and aliases become aliases
-// of the target so later messages still resolve. All of it commits together or not at all (a multi-document transaction), so a failure
-// halfway never leaves transactions pointing at a deleted vendor. The target's category then reaches the moved transactions via OnChange.
+// of the target so later messages still resolve. All of it commits together or not at all, so a failure halfway never leaves
+// transactions pointing at a deleted vendor. The target's category then reaches the moved transactions via OnChange.
 func (s *Service) Merge(ctx context.Context, from, into bson.ObjectID) error {
 	if from == into {
 		return ErrInvalid
 	}
-	sess, err := s.col.Database().Client().StartSession()
-	if err != nil {
-		return err
-	}
-	defer sess.EndSession(ctx)
-	_, err = sess.WithTransaction(ctx, func(ctx context.Context) (any, error) {
-		var src Vendor
-		if err := s.col.FindOne(ctx, bson.M{"_id": from}).Decode(&src); err != nil {
-			return nil, err
+	err := s.db.Tx(ctx, func(tx pgx.Tx) error {
+		var name string
+		var aliases []string
+		// FOR UPDATE keeps a second merge of the same vendor waiting.
+		if err := tx.QueryRow(ctx, `SELECT name, ARRAY(SELECT alias FROM ledger.vendor_aliases WHERE user_id = $1 AND vendor_id = $2 ORDER BY position)
+			FROM ledger.vendors WHERE user_id = $1 AND id = $2 FOR UPDATE`, s.db.UserID, from).Scan(&name, &aliases); err != nil {
+			return err
+		}
+		var found bool
+		if err := tx.QueryRow(ctx, `SELECT true FROM ledger.vendors WHERE user_id = $1 AND id = $2 FOR UPDATE`, s.db.UserID, into).Scan(&found); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE ledger.transactions SET vendor_id = $3 WHERE user_id = $1 AND vendor_id = $2`, s.db.UserID, from, into); err != nil {
+			return err
 		}
 		// Delete first: aliases are unique across vendors, so the target cannot take them while the source still holds them.
-		if _, err := s.col.DeleteOne(ctx, bson.M{"_id": from}); err != nil {
-			return nil, err
+		if _, err := tx.Exec(ctx, `DELETE FROM ledger.vendors WHERE user_id = $1 AND id = $2`, s.db.UserID, from); err != nil {
+			return err
 		}
-		res, err := s.col.UpdateByID(ctx, into, bson.M{"$addToSet": bson.M{"aliases": bson.M{"$each": append(cleanAliases(src.Aliases), Normalize(src.Name))}}})
-		if err != nil {
-			return nil, err
-		}
-		if res.MatchedCount == 0 {
-			return nil, mongo.ErrNoDocuments
-		}
-		_, err = s.txs.UpdateMany(ctx, bson.M{"vendor_id": from}, bson.M{"$set": bson.M{"vendor_id": into}})
-		return nil, err
+		return addAliases(ctx, tx, s.db.UserID, into, cleanAliases(append(aliases, name)))
 	})
 	if err == nil {
 		s.changed(ctx)
@@ -148,9 +169,9 @@ func (s *Service) AddAlias(ctx context.Context, id bson.ObjectID, alias string) 
 	if a == "" {
 		return ErrInvalid
 	}
-	res, err := s.col.UpdateByID(ctx, id, bson.M{"$addToSet": bson.M{"aliases": a}})
-	if err == nil && res.MatchedCount == 0 {
-		err = mongo.ErrNoDocuments
+	err := s.db.Tx(ctx, func(tx pgx.Tx) error { return addAliases(ctx, tx, s.db.UserID, id, []string{a}) })
+	if db.IsMissingRef(err) {
+		return db.ErrNotFound
 	}
 	if err == nil {
 		s.changed(ctx)
@@ -159,12 +180,7 @@ func (s *Service) AddAlias(ctx context.Context, id bson.ObjectID, alias string) 
 }
 
 func (s *Service) List(ctx context.Context) ([]Vendor, error) {
-	cur, err := s.col.Find(ctx, bson.D{}, options.Find().SetSort(bson.D{{Key: "name", Value: 1}}))
-	if err != nil {
-		return nil, err
-	}
-	out := []Vendor{}
-	return out, cur.All(ctx, &out)
+	return db.All[Vendor](ctx, s.db, `SELECT `+cols+` FROM ledger.vendors v WHERE user_id = $1 ORDER BY name`, s.db.UserID)
 }
 
 // PageFilter narrows a vendor page. Zero values mean "any".
@@ -175,43 +191,23 @@ type PageFilter struct {
 	Category string
 }
 
-func (f PageFilter) query() bson.M {
-	q := bson.M{}
+// Page is one page of vendors plus the number matching the filter.
+func (s *Service) Page(ctx context.Context, f PageFilter, order string, skip, limit int64) ([]Vendor, int64, error) {
+	where, args := `ledger.vendors v WHERE user_id = $1`, []any{s.db.UserID}
 	if f.Search != "" {
-		re := bson.Regex{Pattern: regexp.QuoteMeta(f.Search), Options: "i"}
-		q["$or"] = bson.A{bson.M{"name": re}, bson.M{"aliases": re}}
+		args = append(args, db.Like(f.Search))
+		where += ` AND (name ILIKE $2 OR EXISTS (SELECT 1 FROM ledger.vendor_aliases a WHERE a.user_id = v.user_id AND a.vendor_id = v.id AND a.alias ILIKE $2))`
 	}
 	switch {
 	case f.CategoryID != nil:
-		q["category_id"] = *f.CategoryID
+		args = append(args, *f.CategoryID)
+		where += fmt.Sprintf(` AND category_id = $%d`, len(args))
 	case f.Category == "none":
-		q["category_id"] = bson.M{"$exists": false}
+		where += ` AND category_id IS NULL`
 	case f.Category == "set":
-		q["category_id"] = bson.M{"$exists": true}
+		where += ` AND category_id IS NOT NULL`
 	}
-	return q
-}
-
-// Page is one page of vendors plus the number matching the filter. The count runs while the rows load.
-func (s *Service) Page(ctx context.Context, f PageFilter, sort bson.D, skip, limit int64) ([]Vendor, int64, error) {
-	q := f.query()
-	var total int64
-	var cerr error
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		total, cerr = s.col.CountDocuments(ctx, q)
-	}()
-	out := []Vendor{}
-	cur, err := s.col.Find(ctx, q, options.Find().SetSort(sort).SetSkip(skip).SetLimit(limit).SetCollation(&options.Collation{Locale: "en", Strength: 2}))
-	if err == nil {
-		err = cur.All(ctx, &out)
-	}
-	<-done
-	if err == nil {
-		err = cerr
-	}
-	return out, total, err
+	return db.Page[Vendor](ctx, s.db, cols, where, order, skip, limit, args...)
 }
 
 // Match returns the first vendor whose name equals name or whose alias occurs

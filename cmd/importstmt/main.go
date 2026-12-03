@@ -6,6 +6,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"ledger-backend/internal/db"
 	"log"
 	"os"
 	"regexp"
@@ -15,11 +16,8 @@ import (
 
 	"github.com/joho/godotenv"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"ledger-backend/internal/module/accounts"
-	"ledger-backend/internal/module/raw_transactions"
 	"ledger-backend/internal/module/transactions"
 	"ledger-backend/internal/module/vendors"
 )
@@ -143,18 +141,14 @@ func main() {
 	rows := parse(flag.Arg(0))
 
 	_ = godotenv.Load(".env")
-	client, err := mongo.Connect(options.Client().ApplyURI(os.Getenv(envOr("IMPORT_USER", "ME") + "_MONGODB_URI")))
-	if err != nil {
-		log.Fatal(err)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	db := client.Database(os.Getenv(envOr("IMPORT_USER", "ME") + "_MONGODB_DB"))
-	txCol, rawCol := db.Collection(transactions.Collection), db.Collection(raw_transactions.Collection)
-
-	vSvc, err := vendors.NewService(ctx, db)
+	pool, err := db.Open(ctx, os.Getenv("DATABASE_URL"))
 	check(err)
-	aSvc, err := accounts.NewService(ctx, db)
+	d, err := db.ForName(ctx, pool, envOr("IMPORT_USER", "ME"))
+	check(err)
+	vSvc := vendors.NewService(d)
+	aSvc, err := accounts.NewService(ctx, d)
 	check(err)
 	vs, err := vSvc.List(ctx)
 	check(err)
@@ -162,10 +156,9 @@ func main() {
 	check(err)
 
 	lo, hi := rows[0].date.AddDate(0, 0, -1), rows[len(rows)-1].date.AddDate(0, 0, 2)
-	cur, err := txCol.Find(ctx, bson.M{"account_last4": last4, "occurred_at": bson.M{"$gte": lo.UTC(), "$lt": hi.UTC()}})
+	existing, err := db.All[transactions.Transaction](ctx, d, `SELECT `+transactions.Columns+` FROM ledger.transactions t
+		WHERE user_id = $1 AND account_last4 = $2 AND occurred_at >= $3 AND occurred_at < $4 ORDER BY occurred_at, id`, d.UserID, last4, lo, hi)
 	check(err)
-	var existing []transactions.Transaction
-	check(cur.All(ctx, &existing))
 	used := make([]bool, len(existing))
 	fmt.Printf("%d transactions already recorded for %s %s in this window (statement has %d rows)\n", len(existing), bank, last4, len(rows))
 
@@ -201,7 +194,9 @@ func main() {
 			continue
 		}
 		msg := fmt.Sprintf("UBI STATEMENT %s %s %s %.2f %s", r.date.Format("02-01-2006"), r.id, r.text, float64(r.paise)/100, dir)
-		if n, _ := rawCol.CountDocuments(ctx, bson.M{"message": msg}); n > 0 {
+		done, err := transactions.Imported(ctx, d, msg)
+		check(err)
+		if done {
 			fmt.Println("skip (already imported)     ", label)
 			continue
 		}
@@ -227,10 +222,7 @@ func main() {
 		if !*apply {
 			continue
 		}
-		_, err := rawCol.InsertOne(ctx, bson.M{"_id": t.RawID, "message": msg, "received_at": t.ReceivedAt, "status": raw_transactions.StatusParsed})
-		check(err)
-		_, err = txCol.InsertOne(ctx, t)
-		check(err)
+		check(transactions.Import(ctx, d, msg, &t))
 	}
 	fmt.Printf("%d to add (apply=%v, account linked=%v)\n", added, *apply, acc != nil)
 }

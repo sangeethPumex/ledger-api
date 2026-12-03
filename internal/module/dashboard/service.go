@@ -2,14 +2,14 @@ package dashboard
 
 import (
 	"context"
+	"github.com/jackc/pgx/v5"
+	"ledger-backend/internal/db"
 	"log"
 	"sort"
 	"sync"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"golang.org/x/sync/errgroup"
 
 	"ledger-backend/internal/ist"
@@ -23,7 +23,6 @@ import (
 	"ledger-backend/internal/module/snapshots"
 	"ledger-backend/internal/module/stocks"
 	"ledger-backend/internal/nim"
-	"ledger-backend/internal/spend"
 )
 
 // Chatter is the LLM call (nim.Client satisfies it).
@@ -33,9 +32,7 @@ type Chatter interface {
 }
 
 type Service struct {
-	txs      *mongo.Collection // owned by the transactions module; read only
-	vens     *mongo.Collection // vendors module; read only, for display names
-	months   *mongo.Collection // month-end net worth, owned here
+	db       *db.DB
 	accounts *accounts.Service
 	cards    *cards.Service
 	profile  *profile.Service
@@ -46,166 +43,126 @@ type Service struct {
 	llm      Chatter
 	snaps    *snapshots.Service // daily rows; nil in tests
 	copilot  *copilot.Service   // deterministic safe-to-spend and purchase answers; nil in tests
-	chats    *mongo.Collection  // saved AI conversations, owned here
 
 	sumMu sync.Mutex
 	sums  map[string]cachedSummary // 60 s dashboard summaries for the AI paths
 }
 
-func NewService(db *mongo.Database, a *accounts.Service, c *cards.Service, p *profile.Service, e *emis.Service, f *funds.Service, st *stocks.Service, m *mandates.Service, llm Chatter) *Service {
-	s := &Service{txs: db.Collection("transactions"), vens: db.Collection("vendors"), months: db.Collection("networth"), accounts: a, cards: c, profile: p, emis: e, funds: f, stocks: st, mandates: m, llm: llm, chats: db.Collection("ai_chats"), sums: map[string]cachedSummary{}}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if _, err := s.chats.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{Key: "updatedAt", Value: -1}}}); err != nil {
-		log.Printf("dashboard: chat index: %v", err)
-	}
-	return s
+func NewService(d *db.DB, a *accounts.Service, c *cards.Service, p *profile.Service, e *emis.Service, f *funds.Service, st *stocks.Service, m *mandates.Service, llm Chatter) *Service {
+	return &Service{db: d, accounts: a, cards: c, profile: p, emis: e, funds: f, stocks: st, mandates: m, llm: llm, sums: map[string]cachedSummary{}}
 }
 
 type txnDoc struct {
-	ID     bson.ObjectID  `bson:"id"`
-	Vendor string         `bson:"vendor"`
-	At     time.Time      `bson:"at"`
-	Paise  int64          `bson:"paise"`
-	Acc    *bson.ObjectID `bson:"acc"`
-	Card   *bson.ObjectID `bson:"card"`
+	ID     bson.ObjectID  `json:"id"`
+	Vendor string         `json:"vendor"`
+	At     time.Time      `json:"at"`
+	Paise  int64          `json:"paise"`
+	Acc    *bson.ObjectID `json:"acc"`
+	Card   *bson.ObjectID `json:"card"`
 }
 
 type flowDoc struct {
-	ID struct {
-		Dir  string `bson:"dir"`
-		Name string `bson:"name"`
-	} `bson:"_id"`
-	Paise int64    `bson:"paise"`
-	Count int      `bson:"count"`
-	Txns  []txnDoc `bson:"txns"`
+	ID    struct{ Dir, Name string }
+	Paise int64
+	Count int
+	Txns  []txnDoc
 }
 
 type dayDoc struct {
-	ID  string `bson:"_id"`
-	Sum int64  `bson:"paise"`
+	ID  string
+	Sum int64
 	Top struct {
-		Vendor string `bson:"vendor"`
-		Cat    string `bson:"cat"`
-		Paise  int64  `bson:"paise"`
-	} `bson:"top"`
+		Vendor string `json:"vendor"`
+		Cat    string `json:"cat"`
+		Paise  int64  `json:"paise"`
+	}
 }
 
-// labelExpr names a transaction's counterparty after a $lookup of vendors into "ven": a saved vendor's name beats the raw SMS payee / UPI id.
-func labelExpr() bson.M {
-	str := func(path string) bson.M { return bson.M{"$ifNull": bson.A{path, ""}} }
-	nonEmpty := func(path string) bson.M { return bson.M{"$gt": bson.A{bson.M{"$strLenCP": str(path)}, 0}} }
-	return bson.M{"$ifNull": bson.A{bson.M{"$first": "$ven.name"}, bson.M{"$cond": bson.A{nonEmpty("$raw_vendor"), "$raw_vendor", bson.M{"$cond": bson.A{nonEmpty("$upi_id"), "$upi_id", "Unknown"}}}}}}
-}
+// counted is every income and spending line of a window as the dashboard sees it, parameters $1 user, $2 from, $3 to. Spending is the
+// user's own part (what a friend owes back is taken off) with a split payment counted once per category. Transfers, refunds and card-bill
+// payments never match. A saved vendor's name beats the raw SMS payee / UPI id; the flow name is the payer for income, else the category.
+const counted = `WITH line AS (
+		SELECT id, type, occurred_at, received_at, account_id, card_id, vendor_id, category_id, raw_vendor, upi_id, paise
+		FROM ledger.spend_parts WHERE user_id = $1 AND occurred_at >= $2 AND occurred_at < $3
+		UNION ALL
+		SELECT id, type, occurred_at, received_at, account_id, card_id, vendor_id, category_id, raw_vendor, upi_id, amount_paise - owed_paise
+		FROM ledger.transactions
+		WHERE user_id = $1 AND occurred_at >= $2 AND occurred_at < $3 AND type = 'income' AND direction <> 'debit' AND amount_paise > owed_paise
+	), named AS (
+		SELECT l.id, l.occurred_at, l.received_at AS at, l.account_id, l.card_id, l.paise,
+			CASE WHEN l.type = 'income' THEN 'in' ELSE 'out' END AS dir,
+			coalesce(v.name, nullif(l.raw_vendor, ''), nullif(l.upi_id, ''), 'Unknown') AS label,
+			coalesce(c.name, 'Uncategorised') AS cat,
+			CASE WHEN l.type = 'income' THEN coalesce(v.name, nullif(l.raw_vendor, ''), nullif(l.upi_id, ''), 'Unknown')
+				WHEN l.type = 'emi' THEN 'EMIs' ELSE coalesce(c.name, 'Uncategorised') END AS name
+		FROM line l
+		LEFT JOIN ledger.vendors v ON v.user_id = $1 AND v.id = l.vendor_id
+		LEFT JOIN ledger.categories c ON c.user_id = $1 AND c.id = l.category_id
+	)`
 
-// aggregate classifies a window of transactions in one pipeline: totals per flow (income by payer, spend by category) with each flow's
-// biggest transactions, and spend per IST day with the day's biggest transaction. Transfers, refunds and card-bill payments never match.
-func (s *Service) aggregate(ctx context.Context, from, to time.Time) ([]flowDoc, []dayDoc, error) {
-	pipe := mongo.Pipeline{
-		{{Key: "$match", Value: bson.M{
-			"occurred_at": bson.M{"$gte": from.UTC(), "$lt": to.UTC()},
-			"$or": bson.A{
-				bson.M{"type": "income", "direction": bson.M{"$ne": "debit"}},
-				bson.M{"type": bson.M{"$in": bson.A{"expense", "atm", "emi"}}, "direction": bson.M{"$ne": "credit"}},
-			},
-		}}},
-	}
-	// The part a friend owes back is not the user's spend, and a split payment counts once per category; everything below sees only that.
-	pipe = append(pipe, spend.Parts()...)
-	pipe = append(pipe, mongo.Pipeline{
-		{{Key: "$lookup", Value: bson.M{"from": "categories", "localField": "category_id", "foreignField": "_id", "as": "cat"}}},
-		{{Key: "$lookup", Value: bson.M{"from": "vendors", "localField": "vendor_id", "foreignField": "_id", "as": "ven"}}},
-		{{Key: "$addFields", Value: bson.M{
-			"_dir":   bson.M{"$cond": bson.A{bson.M{"$eq": bson.A{"$type", "income"}}, "in", "out"}},
-			"_label": labelExpr(),
-			"_cat":   bson.M{"$ifNull": bson.A{bson.M{"$first": "$cat.name"}, "Uncategorised"}},
-		}}},
-		{{Key: "$addFields", Value: bson.M{"_name": bson.M{"$switch": bson.M{
-			"branches": bson.A{
-				bson.M{"case": bson.M{"$eq": bson.A{"$_dir", "in"}}, "then": "$_label"},
-				bson.M{"case": bson.M{"$eq": bson.A{"$type", "emi"}}, "then": "EMIs"},
-			},
-			"default": "$_cat",
-		}}}}},
-		{{Key: "$facet", Value: bson.M{
-			"flows": bson.A{bson.M{"$group": bson.M{
-				"_id":   bson.M{"dir": "$_dir", "name": "$_name"},
-				"paise": bson.M{"$sum": "$amount_paise"},
-				"count": bson.M{"$sum": 1},
-				"txns": bson.M{"$topN": bson.M{"n": 8, "sortBy": bson.M{"amount_paise": -1},
-					"output": bson.M{"id": "$_id", "vendor": "$_label", "at": bson.M{"$ifNull": bson.A{"$received_at", "$occurred_at"}}, "paise": "$amount_paise", "acc": "$account_id", "card": "$card_id"}}},
-			}}},
-			// Spend per vendor (investments left out), stored as flows with dir "vendor" so the flows list carries them.
-			"vendors": bson.A{
-				bson.M{"$match": bson.M{"_dir": "out"}},
-				bson.M{"$match": bson.M{"$expr": bson.M{"$not": bson.A{bson.M{"$regexMatch": bson.M{"input": "$_cat", "regex": investPattern, "options": "i"}}}}}},
-				bson.M{"$group": bson.M{
-					"_id":   bson.M{"dir": "vendor", "name": "$_label"},
-					"paise": bson.M{"$sum": "$amount_paise"},
-					"count": bson.M{"$sum": 1},
-					"txns": bson.M{"$topN": bson.M{"n": 8, "sortBy": bson.M{"amount_paise": -1},
-						"output": bson.M{"id": "$_id", "vendor": "$_label", "at": bson.M{"$ifNull": bson.A{"$received_at", "$occurred_at"}}, "paise": "$amount_paise", "acc": "$account_id", "card": "$card_id"}}},
-				}},
-			},
-			"daily": bson.A{
-				bson.M{"$match": bson.M{"_dir": "out"}},
-				bson.M{"$match": bson.M{"$expr": bson.M{"$not": bson.A{bson.M{"$regexMatch": bson.M{"input": "$_name", "regex": investPattern, "options": "i"}}}}}},
-				bson.M{"$group": bson.M{
-					"_id":   bson.M{"$dateToString": bson.M{"format": "%Y-%m-%d", "date": "$occurred_at", "timezone": "Asia/Kolkata"}},
-					"paise": bson.M{"$sum": "$amount_paise"},
-					"top":   bson.M{"$top": bson.M{"sortBy": bson.M{"amount_paise": -1}, "output": bson.M{"vendor": "$_label", "cat": "$_cat", "paise": "$amount_paise"}}},
-				}},
-				bson.M{"$sort": bson.M{"_id": 1}},
-			},
-		}}},
-	}...)
-	cur, err := s.txs.Aggregate(ctx, pipe)
-	if err != nil {
-		return nil, nil, err
-	}
-	var res []struct {
-		Flows   []flowDoc `bson:"flows"`
-		Vendors []flowDoc `bson:"vendors"`
-		Daily   []dayDoc  `bson:"daily"`
-	}
-	if err := cur.All(ctx, &res); err != nil || len(res) == 0 {
-		return nil, nil, err
-	}
-	return append(res[0].Flows, res[0].Vendors...), res[0].Daily, nil
+// aggregate classifies a window of transactions: totals per flow (income by payer, spend by category, and spend per vendor with
+// investments left out, under dir "vendor") each with its biggest transactions, and spend per IST day with the day's biggest.
+// Two queries in one round trip.
+func (s *Service) aggregate(ctx context.Context, from, to time.Time) (flows []flowDoc, days []dayDoc, err error) {
+	args := []any{s.db.UserID, from.UTC(), to.UTC(), investPattern}
+	b := &pgx.Batch{}
+	b.Queue(counted+`, grouped AS (
+			SELECT dir, name, id, label, at, paise, account_id, card_id FROM named
+			UNION ALL
+			SELECT 'vendor', label, id, label, at, paise, account_id, card_id FROM named WHERE dir = 'out' AND cat !~* $4
+		), ranked AS (
+			SELECT *, row_number() OVER (PARTITION BY dir, name ORDER BY paise DESC, id) AS n FROM grouped
+		)
+		SELECT dir, name, sum(paise)::bigint, count(*),
+			json_agg(json_build_object('id', id, 'vendor', label, 'at', at, 'paise', paise, 'acc', account_id, 'card', card_id) ORDER BY n) FILTER (WHERE n <= 8)
+		FROM ranked GROUP BY dir, name ORDER BY dir, name`, args...).Query(func(rows pgx.Rows) error {
+		var f flowDoc
+		_, err := pgx.ForEachRow(rows, []any{&f.ID.Dir, &f.ID.Name, &f.Paise, &f.Count, &f.Txns}, func() error {
+			flows = append(flows, f)
+			f.Txns = nil // the next row must not reuse this one's array
+			return nil
+		})
+		return err
+	})
+	b.Queue(counted+`
+		SELECT to_char(occurred_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') AS day, sum(paise)::bigint,
+			(array_agg(json_build_object('vendor', label, 'cat', cat, 'paise', paise) ORDER BY paise DESC, id))[1]
+		FROM named WHERE dir = 'out' AND name !~* $4 GROUP BY day ORDER BY day`, args...).Query(func(rows pgx.Rows) error {
+		var d dayDoc
+		_, err := pgx.ForEachRow(rows, []any{&d.ID, &d.Sum, &d.Top}, func() error {
+			days = append(days, d)
+			return nil
+		})
+		return err
+	})
+	return flows, days, s.db.SendBatch(ctx, b).Close()
 }
 
 // cardPayments sums the bill payments (type card_bill_payment, money going out) of a window, with the biggest ones. nil when there are none.
 // They are left out of aggregate on purpose: the card purchases they settle are counted as spending already.
 func (s *Service) cardPayments(ctx context.Context, from, to time.Time, n names) (*Flow, error) {
-	cur, err := s.txs.Aggregate(ctx, mongo.Pipeline{
-		{{Key: "$match", Value: bson.M{"occurred_at": bson.M{"$gte": from.UTC(), "$lt": to.UTC()}, "type": "card_bill_payment", "direction": bson.M{"$ne": "credit"}}}},
-		{{Key: "$group", Value: bson.M{
-			"_id": nil, "paise": bson.M{"$sum": "$amount_paise"}, "count": bson.M{"$sum": 1},
-			"txns": bson.M{"$topN": bson.M{"n": 8, "sortBy": bson.M{"amount_paise": -1},
-				"output": bson.M{"id": "$_id", "paid": "$paid_card_id", "raw": "$raw_vendor", "at": bson.M{"$ifNull": bson.A{"$received_at", "$occurred_at"}}, "paise": "$amount_paise", "acc": "$account_id", "card": "$card_id"}}},
-		}}},
-	})
-	if err != nil {
+	type bill struct {
+		ID    bson.ObjectID  `db:"id"`
+		Paid  *bson.ObjectID `db:"paid_card_id"`
+		Raw   string         `db:"raw_vendor"`
+		At    time.Time      `db:"received_at"`
+		Paise int64          `db:"amount_paise"`
+		Acc   *bson.ObjectID `db:"account_id"`
+		Card  *bson.ObjectID `db:"card_id"`
+		Count int            `db:"count"`
+		Total int64          `db:"total"`
+	}
+	// The window functions count and total every payment before the limit keeps the biggest.
+	got, err := db.All[bill](ctx, s.db, `SELECT id, paid_card_id, raw_vendor, received_at, amount_paise, account_id, card_id,
+			count(*) OVER () AS count, (sum(amount_paise) OVER ())::bigint AS total
+		FROM ledger.transactions
+		WHERE user_id = $1 AND occurred_at >= $2 AND occurred_at < $3 AND type = 'card_bill_payment' AND direction <> 'credit'
+		ORDER BY amount_paise DESC, id LIMIT 8`, s.db.UserID, from.UTC(), to.UTC())
+	if err != nil || len(got) == 0 {
 		return nil, err
 	}
-	var res []struct {
-		Paise int64 `bson:"paise"`
-		Count int   `bson:"count"`
-		Txns  []struct {
-			ID    bson.ObjectID  `bson:"id"`
-			Paid  *bson.ObjectID `bson:"paid"`
-			Raw   string         `bson:"raw"`
-			At    time.Time      `bson:"at"`
-			Paise int64          `bson:"paise"`
-			Acc   *bson.ObjectID `bson:"acc"`
-			Card  *bson.ObjectID `bson:"card"`
-		} `bson:"txns"`
-	}
-	if err := cur.All(ctx, &res); err != nil || len(res) == 0 {
-		return nil, err
-	}
-	f := &Flow{ID: "out-card-payments", Name: "Credit card payments", Tone: "card", Paise: res[0].Paise, Count: res[0].Count, Txns: make([]TxnView, 0, len(res[0].Txns))}
-	for _, t := range res[0].Txns {
+	f := &Flow{ID: "out-card-payments", Name: "Credit card payments", Tone: "card", Paise: got[0].Total, Count: got[0].Count, Txns: make([]TxnView, 0, len(got))}
+	for _, t := range got {
 		label := t.Raw
 		if t.Paid != nil && n.card[*t.Paid] != "" {
 			label = n.card[*t.Paid] // the card it paid, when linked
@@ -272,78 +229,36 @@ func (n names) flows(docs []flowDoc, dir string) []Flow {
 	return out
 }
 
-type recentDoc struct {
-	ID          bson.ObjectID  `bson:"_id"`
-	Type        string         `bson:"type"`
-	Direction   string         `bson:"direction"`
-	AmountPaise int64          `bson:"amount_paise"`
-	OccurredAt  time.Time      `bson:"occurred_at"`
-	ReceivedAt  *time.Time     `bson:"received_at"`
-	RawVendor   string         `bson:"raw_vendor"`
-	UPIID       string         `bson:"upi_id"`
-	Bank        string         `bson:"bank"`
-	Last4       string         `bson:"account_last4"`
-	AccountID   *bson.ObjectID `bson:"account_id"`
-	CardID      *bson.ObjectID `bson:"card_id"`
-	VendorID    *bson.ObjectID `bson:"vendor_id"`
-}
-
 func (s *Service) recent(ctx context.Context, r Range, n names, limit int64) ([]TxnView, error) {
-	cur, err := s.txs.Find(ctx, bson.M{"occurred_at": bson.M{"$gte": r.From.UTC(), "$lt": r.To.UTC()}},
-		options.Find().SetSort(bson.D{{Key: "received_at", Value: -1}, {Key: "occurred_at", Value: -1}, {Key: "_id", Value: -1}}).SetLimit(limit))
+	type doc struct {
+		ID        bson.ObjectID  `db:"id"`
+		Type      string         `db:"type"`
+		Direction string         `db:"direction"`
+		Paise     int64          `db:"amount_paise"`
+		At        time.Time      `db:"received_at"`
+		Vendor    string         `db:"vendor"`
+		Bank      string         `db:"bank"`
+		Last4     string         `db:"account_last4"`
+		AccountID *bson.ObjectID `db:"account_id"`
+		CardID    *bson.ObjectID `db:"card_id"`
+	}
+	// A saved vendor's name beats the raw SMS payee / UPI id.
+	docs, err := db.All[doc](ctx, s.db, `SELECT t.id, t.type, t.direction, t.amount_paise, t.received_at, t.bank, t.account_last4, t.account_id, t.card_id,
+			coalesce(v.name, nullif(t.raw_vendor, ''), nullif(t.upi_id, ''), 'Unknown') AS vendor
+		FROM ledger.transactions t LEFT JOIN ledger.vendors v ON v.user_id = t.user_id AND v.id = t.vendor_id
+		WHERE t.user_id = $1 AND t.occurred_at >= $2 AND t.occurred_at < $3
+		ORDER BY t.received_at DESC, t.occurred_at DESC, t.id DESC LIMIT $4`, s.db.UserID, r.From.UTC(), r.To.UTC(), limit)
 	if err != nil {
 		return nil, err
 	}
-	var docs []recentDoc
-	if err := cur.All(ctx, &docs); err != nil {
-		return nil, err
-	}
-	// A saved vendor's name beats the raw SMS payee / UPI id.
-	var ids bson.A
-	for _, d := range docs {
-		if d.VendorID != nil {
-			ids = append(ids, *d.VendorID)
-		}
-	}
-	vname := map[bson.ObjectID]string{}
-	if len(ids) > 0 {
-		vc, err := s.vens.Find(ctx, bson.M{"_id": bson.M{"$in": ids}}, options.Find().SetProjection(bson.M{"name": 1}))
-		if err != nil {
-			return nil, err
-		}
-		var vs []struct {
-			ID   bson.ObjectID `bson:"_id"`
-			Name string        `bson:"name"`
-		}
-		if err := vc.All(ctx, &vs); err != nil {
-			return nil, err
-		}
-		for _, v := range vs {
-			vname[v.ID] = v.Name
-		}
-	}
 	out := make([]TxnView, 0, len(docs))
 	for _, d := range docs {
-		vendor := d.RawVendor
-		if d.VendorID != nil && vname[*d.VendorID] != "" {
-			vendor = vname[*d.VendorID]
-		}
-		if vendor == "" {
-			vendor = d.UPIID
-		}
-		if vendor == "" {
-			vendor = "Unknown"
-		}
 		src := n.source(d.AccountID, d.CardID)
 		if src == "" && d.Last4 != "" {
 			src = d.Bank
 		}
 		credit := d.Direction == "credit" || (d.Direction == "" && (d.Type == "income" || d.Type == "refund"))
-		at := d.OccurredAt
-		if d.ReceivedAt != nil {
-			at = *d.ReceivedAt
-		}
-		out = append(out, TxnView{ID: d.ID.Hex(), Vendor: vendor, Source: src, At: at.UTC().Format(time.RFC3339), Paise: d.AmountPaise, Credit: credit})
+		out = append(out, TxnView{ID: d.ID.Hex(), Vendor: d.Vendor, Source: src, At: d.At.UTC().Format(time.RFC3339), Paise: d.Paise, Credit: credit})
 	}
 	return out, nil
 }
@@ -387,21 +302,10 @@ type Response struct {
 }
 
 // owedToYou is what is still outstanding on payments made for others.
-func (s *Service) owedToYou(ctx context.Context) (int64, error) {
-	cur, err := s.txs.Aggregate(ctx, mongo.Pipeline{
-		{{Key: "$match", Value: bson.M{"owed_paise": bson.M{"$gt": 0}}}},
-		{{Key: "$group", Value: bson.M{"_id": nil, "paise": bson.M{"$sum": bson.M{"$subtract": bson.A{"$owed_paise", bson.M{"$ifNull": bson.A{"$repaid_paise", 0}}}}}}}},
-	})
-	if err != nil {
-		return 0, err
-	}
-	var res []struct {
-		Paise int64 `bson:"paise"`
-	}
-	if err := cur.All(ctx, &res); err != nil || len(res) == 0 {
-		return 0, err
-	}
-	return res[0].Paise, nil
+func (s *Service) owedToYou(ctx context.Context) (paise int64, err error) {
+	err = s.db.QueryRow(ctx, `SELECT coalesce(sum(owed_paise - repaid_paise), 0)::bigint FROM ledger.transactions WHERE user_id = $1 AND owed_paise > 0`,
+		s.db.UserID).Scan(&paise)
+	return paise, err
 }
 
 // Get builds the whole dashboard for a period. It also nudges a background NAV refresh so fund values are fresh next time.

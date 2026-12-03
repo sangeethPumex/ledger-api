@@ -2,7 +2,8 @@ package copilot
 
 import (
 	"context"
-	"errors"
+	"github.com/jackc/pgx/v5"
+	"ledger-backend/internal/db"
 	"log"
 	"net/url"
 	"strings"
@@ -10,8 +11,6 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 
@@ -28,7 +27,6 @@ import (
 	"ledger-backend/internal/module/mandates"
 	"ledger-backend/internal/module/profile"
 	"ledger-backend/internal/module/snapshots"
-	"ledger-backend/internal/spend"
 )
 
 const (
@@ -41,18 +39,23 @@ const (
 
 // Want is something parked on the cooling-off list. Status: parked, bought or dropped.
 type Want struct {
-	ID          bson.ObjectID `json:"id" bson:"_id"`
-	Name        string        `json:"name" bson:"name"`
-	AmountPaise int64         `json:"amountPaise" bson:"amount_paise"`
-	Need        bool          `json:"need" bson:"need"`
-	Uses        int           `json:"uses" bson:"uses"`
-	Link        string        `json:"link,omitempty" bson:"link,omitempty"`
-	RemindAt    *time.Time    `json:"remindAt,omitempty" bson:"remind_at,omitempty"`
-	Status      string        `json:"status" bson:"status"`
-	BoughtAt    *time.Time    `json:"boughtAt,omitempty" bson:"bought_at,omitempty"`
-	Glad        *bool         `json:"glad,omitempty" bson:"glad,omitempty"`
-	CreatedAt   time.Time     `json:"createdAt" bson:"created_at"`
+	ID          bson.ObjectID `json:"id" db:"id"`
+	Name        string        `json:"name" db:"name"`
+	AmountPaise int64         `json:"amountPaise" db:"amount_paise"`
+	Need        bool          `json:"need" db:"need"`
+	Uses        int           `json:"uses" db:"uses"`
+	Link        string        `json:"link,omitempty" db:"link"`
+	RemindAt    *time.Time    `json:"remindAt,omitempty" db:"remind_at"`
+	Status      string        `json:"status" db:"status"`
+	BoughtAt    *time.Time    `json:"boughtAt,omitempty" db:"bought_at"`
+	Glad        *bool         `json:"glad,omitempty" db:"glad"`
+	CreatedAt   time.Time     `json:"createdAt" db:"created_at"`
 }
+
+const (
+	wantColumns  = `id, name, amount_paise, need, uses, link, remind_at, status, bought_at, glad, created_at`
+	nudgeColumns = `id, kind, title, body, tone, action_label, action_href, ref, stake_paise, state, snoozed_until, created_at`
+)
 
 type WantInput struct {
 	Name        string `json:"name"`
@@ -92,7 +95,7 @@ func (in *WantInput) Parse() (Want, string) {
 }
 
 type Service struct {
-	nudges, mutes, wants, settings, txs *mongo.Collection
+	db *db.DB
 
 	accounts *accounts.Service
 	cards    *cards.Service
@@ -116,20 +119,13 @@ type Service struct {
 	poke chan struct{}
 }
 
-func NewService(ctx context.Context, db *mongo.Database, a *accounts.Service, c *cards.Service, p *profile.Service, e *emis.Service, f *funds.Service, m *mandates.Service, b *budgets.Service, cat *categories.Service, in *insights.Service, sn *snapshots.Service, push *brainjogger.Service) (*Service, error) {
-	s := &Service{nudges: db.Collection("nudges"), mutes: db.Collection("nudge_mutes"), wants: db.Collection("wants"), settings: db.Collection("copilot_settings"), txs: db.Collection("transactions"),
-		accounts: a, cards: c, profile: p, emis: e, funds: f, mandates: m, budgets: b, cats: cat, insights: in, snaps: sn, push: push, poke: make(chan struct{}, 1)}
-	// Old nudges expire on their own, so the collection stays small however long the app runs.
-	_, err := s.nudges.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		{Keys: bson.D{{Key: "created_at", Value: -1}}, Options: options.Index().SetExpireAfterSeconds(int32(nudgeKeep.Seconds()))},
-		{Keys: bson.D{{Key: "state", Value: 1}, {Key: "created_at", Value: -1}}},
-	})
-	return s, err
+func NewService(d *db.DB, a *accounts.Service, c *cards.Service, p *profile.Service, e *emis.Service, f *funds.Service, m *mandates.Service, b *budgets.Service, cat *categories.Service, in *insights.Service, sn *snapshots.Service, push *brainjogger.Service) *Service {
+	return &Service{db: d, accounts: a, cards: c, profile: p, emis: e, funds: f, mandates: m, budgets: b, cats: cat, insights: in, snaps: sn, push: push, poke: make(chan struct{}, 1)}
 }
 
 // SetMode changes how hard the money has to last, for every number the app shows.
 func (s *Service) SetMode(ctx context.Context, key string) error {
-	_, err := s.settings.UpdateByID(ctx, "mode", bson.M{"$set": bson.M{"key": key}}, options.UpdateOne().SetUpsert(true))
+	_, err := s.db.Exec(ctx, `INSERT INTO ledger.copilot_settings (user_id, mode) VALUES ($1, $2) ON CONFLICT (user_id) DO UPDATE SET mode = excluded.mode`, s.db.UserID, key)
 	s.Invalidate()
 	return err
 }
@@ -210,31 +206,7 @@ func (s *Service) gather(ctx context.Context, now time.Time) (*State, error) {
 		rows, err = s.snaps.Range(c, today.AddDate(0, 0, -historyDays).Format("2006-01-02"), today.AddDate(0, 0, -1).Format("2006-01-02"))
 		return
 	})
-	g.Go(func() error { return s.todaySpend(c, today, st) })
-	g.Go(func() (err error) { st.Owed, err = s.owed(c); return })
-	g.Go(func() (err error) { st.Vendors, err = s.vendorWeeks(c, today); return })
-	g.Go(func() error {
-		var d struct {
-			Key string `bson:"key"`
-		}
-		st.Mode = DefaultMode
-		if err := s.settings.FindOne(c, bson.M{"_id": "mode"}).Decode(&d); err != nil {
-			if errors.Is(err, mongo.ErrNoDocuments) {
-				return nil
-			}
-			return err
-		}
-		st.Mode = d.Key
-		return nil
-	})
-	g.Go(func() error {
-		cur, err := s.wants.Find(c, bson.D{}, options.Find().SetSort(bson.D{{Key: "created_at", Value: -1}}).SetLimit(maxWants))
-		if err != nil {
-			return err
-		}
-		st.Wants = []Want{}
-		return cur.All(c, &st.Wants)
-	})
+	g.Go(func() error { return s.activity(c, today, st) })
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
@@ -315,92 +287,46 @@ func (s *Service) recurring(ctx context.Context, now time.Time) []insights.Recur
 	return fresh
 }
 
-func (s *Service) todaySpend(ctx context.Context, today time.Time, st *State) error {
-	pipe := append(mongo.Pipeline{{{Key: "$match", Value: spend.Match(today, today.AddDate(0, 0, 1))}}}, spend.Net()...)
-	pipe = append(pipe, mongo.Pipeline{
-		{{Key: "$lookup", Value: bson.M{"from": "vendors", "localField": "vendor_id", "foreignField": "_id", "as": "ven"}}},
-		{{Key: "$group", Value: bson.M{
-			"_id":   nil,
-			"total": bson.M{"$sum": "$amount_paise"},
-			"card":  bson.M{"$sum": bson.M{"$cond": bson.A{bson.M{"$ifNull": bson.A{"$card_id", false}}, "$amount_paise", 0}}},
-			"top": bson.M{"$top": bson.M{"sortBy": bson.M{"amount_paise": -1}, "output": bson.M{"id": "$_id", "paise": "$amount_paise",
-				"vendor": bson.M{"$ifNull": bson.A{bson.M{"$first": "$ven.name"}, "$raw_vendor", "$upi_id", "a payee"}}}}},
-		}}},
-	}...)
-	cur, err := s.txs.Aggregate(ctx, pipe)
-	if err != nil {
-		return err
-	}
-	var res []struct {
-		Total int64 `bson:"total"`
-		Card  int64 `bson:"card"`
-		Top   struct {
-			ID     bson.ObjectID `bson:"id"`
-			Paise  int64         `bson:"paise"`
-			Vendor string        `bson:"vendor"`
-		} `bson:"top"`
-	}
-	if err := cur.All(ctx, &res); err != nil || len(res) == 0 {
-		return err
-	}
-	st.TodaySpent, st.TodayCard = res[0].Total, res[0].Card
-	st.TopToday = &TopTxn{res[0].Top.ID.Hex(), res[0].Top.Vendor, res[0].Top.Paise}
-	return nil
-}
-
-func (s *Service) owed(ctx context.Context) (int64, error) {
-	cur, err := s.txs.Aggregate(ctx, mongo.Pipeline{
-		{{Key: "$match", Value: bson.M{"owed_paise": bson.M{"$gt": 0}}}}, // rides the partial index
-		{{Key: "$group", Value: bson.M{"_id": nil, "paise": bson.M{"$sum": bson.M{"$subtract": bson.A{"$owed_paise", bson.M{"$ifNull": bson.A{"$repaid_paise", 0}}}}}}}},
-	})
-	if err != nil {
-		return 0, err
-	}
-	var res []struct {
-		Paise int64 `bson:"paise"`
-	}
-	if err := cur.All(ctx, &res); err != nil || len(res) == 0 {
-		return 0, err
-	}
-	return res[0].Paise, nil
-}
-
-// vendorWeeks counts payments per saved vendor this week (from Monday) and last week; the name lookup runs once per vendor.
-func (s *Service) vendorWeeks(ctx context.Context, today time.Time) ([]VendorWeek, error) {
+// activity reads today's spending, what friends owe, the repeat vendors, the mode and the wants in one round trip.
+func (s *Service) activity(ctx context.Context, today time.Time, st *State) error {
 	monday := today.AddDate(0, 0, -(int(today.Weekday())+6)%7)
-	match := spend.Match(monday.AddDate(0, 0, -7), today.AddDate(0, 0, 1))
-	match["vendor_id"] = bson.M{"$ne": nil}
-	isThis := bson.M{"$gte": bson.A{"$occurred_at", monday.UTC()}}
-	cur, err := s.txs.Aggregate(ctx, mongo.Pipeline{
-		{{Key: "$match", Value: match}},
-		{{Key: "$group", Value: bson.M{"_id": "$vendor_id",
-			"count": bson.M{"$sum": bson.M{"$cond": bson.A{isThis, 1, 0}}},
-			"last":  bson.M{"$sum": bson.M{"$cond": bson.A{isThis, 0, 1}}},
-			"paise": bson.M{"$sum": bson.M{"$cond": bson.A{isThis, "$amount_paise", 0}}},
-		}}},
-		{{Key: "$match", Value: bson.M{"count": bson.M{"$gte": 3}}}},
-		{{Key: "$lookup", Value: bson.M{"from": "vendors", "localField": "_id", "foreignField": "_id", "as": "v"}}},
-		{{Key: "$project", Value: bson.M{"count": 1, "last": 1, "paise": 1, "name": bson.M{"$first": "$v.name"}}}},
+	tomorrow := today.AddDate(0, 0, 1)
+	st.Mode = DefaultMode
+	b := &pgx.Batch{}
+	b.Queue(`SELECT s.id, coalesce(v.name, nullif(s.raw_vendor, ''), nullif(s.upi_id, ''), 'a payee'), s.paise,
+			(sum(s.paise) OVER ())::bigint, coalesce(sum(s.paise) FILTER (WHERE s.card_id IS NOT NULL) OVER (), 0)::bigint
+		FROM ledger.spend s LEFT JOIN ledger.vendors v ON v.user_id = s.user_id AND v.id = s.vendor_id
+		WHERE s.user_id = $1 AND s.occurred_at >= $2 AND s.occurred_at < $3
+		ORDER BY s.paise DESC, s.id LIMIT 1`, s.db.UserID, today, tomorrow).Query(func(rows pgx.Rows) error {
+		var top TopTxn
+		_, err := pgx.ForEachRow(rows, []any{&top.ID, &top.Vendor, &top.Paise, &st.TodaySpent, &st.TodayCard}, func() error {
+			st.TopToday = &top
+			return nil
+		})
+		return err
 	})
-	if err != nil {
-		return nil, err
-	}
-	var res []struct {
-		Name  string `bson:"name"`
-		Count int    `bson:"count"`
-		Last  int    `bson:"last"`
-		Paise int64  `bson:"paise"`
-	}
-	if err := cur.All(ctx, &res); err != nil {
-		return nil, err
-	}
-	out := make([]VendorWeek, 0, len(res))
-	for _, r := range res {
-		if r.Name != "" {
-			out = append(out, VendorWeek{r.Name, r.Count, r.Last, r.Paise})
-		}
-	}
-	return out, nil
+	b.Queue(`SELECT coalesce(sum(owed_paise - repaid_paise), 0)::bigint FROM ledger.transactions WHERE user_id = $1 AND owed_paise > 0`,
+		s.db.UserID).QueryRow(func(row pgx.Row) error { return row.Scan(&st.Owed) })
+	// Payments per saved vendor this week (from Monday) and last week.
+	b.Queue(`SELECT v.name, count(*) FILTER (WHERE s.occurred_at >= $3), count(*) FILTER (WHERE s.occurred_at < $3),
+			coalesce(sum(s.paise) FILTER (WHERE s.occurred_at >= $3), 0)::bigint
+		FROM ledger.spend s JOIN ledger.vendors v ON v.user_id = s.user_id AND v.id = s.vendor_id
+		WHERE s.user_id = $1 AND s.occurred_at >= $2 AND s.occurred_at < $4
+		GROUP BY v.user_id, v.id
+		HAVING count(*) FILTER (WHERE s.occurred_at >= $3) >= 3
+		ORDER BY 4 DESC, 1`, s.db.UserID, monday.AddDate(0, 0, -7), monday, tomorrow).Query(func(rows pgx.Rows) (err error) {
+		st.Vendors, err = pgx.CollectRows(rows, pgx.RowToStructByPos[VendorWeek])
+		return
+	})
+	b.Queue(`SELECT mode FROM ledger.copilot_settings WHERE user_id = $1`, s.db.UserID).Query(func(rows pgx.Rows) error {
+		_, err := pgx.ForEachRow(rows, []any{&st.Mode}, func() error { return nil })
+		return err
+	})
+	b.Queue(`SELECT `+wantColumns+` FROM ledger.wants WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2`, s.db.UserID, maxWants).Query(func(rows pgx.Rows) (err error) {
+		st.Wants, err = pgx.CollectRows(rows, pgx.RowToStructByNameLax[Want])
+		return
+	})
+	return s.db.SendBatch(ctx, b).Close()
 }
 
 // Overview is everything the app shows from the engine, in one response. The numbers are computed from the shared State, so no reader costs a query of its own.
@@ -432,30 +358,11 @@ func (s *Service) Overview(ctx context.Context, now time.Time) (*Overview, error
 	return o, nil
 }
 
-// active is what still waits for the user, biggest money first.
-func (s *Service) active(ctx context.Context, now time.Time, limit int64) ([]Nudge, error) {
-	cur, err := s.nudges.Find(ctx, bson.M{"state": "new", "$or": bson.A{bson.M{"snoozed_until": nil}, bson.M{"snoozed_until": bson.M{"$lte": now.UTC()}}}},
-		options.Find().SetSort(bson.D{{Key: "created_at", Value: -1}}).SetLimit(50))
-	if err != nil {
-		return nil, err
-	}
-	out := []Nudge{}
-	if err := cur.All(ctx, &out); err != nil {
-		return nil, err
-	}
-	sortByStake(out)
-	if int64(len(out)) > limit {
-		out = out[:limit]
-	}
-	return out, nil
-}
-
-func sortByStake(ns []Nudge) {
-	for i := 1; i < len(ns); i++ {
-		for j := i; j > 0 && ns[j].StakePaise > ns[j-1].StakePaise; j-- {
-			ns[j], ns[j-1] = ns[j-1], ns[j]
-		}
-	}
+// active is what still waits for the user: of the 50 newest, the biggest money first.
+func (s *Service) active(ctx context.Context, now time.Time, limit int) ([]Nudge, error) {
+	return db.All[Nudge](ctx, s.db, `SELECT * FROM (SELECT `+nudgeColumns+` FROM ledger.nudges
+			WHERE user_id = $1 AND state = 'new' AND (snoozed_until IS NULL OR snoozed_until <= $2) ORDER BY created_at DESC LIMIT 50) n
+		ORDER BY stake_paise DESC, created_at DESC LIMIT $3`, s.db.UserID, now, limit)
 }
 
 // Inbox is the nudge history with what is muted. Active ones come first.
@@ -476,12 +383,8 @@ func (s *Service) Inbox(ctx context.Context, now time.Time) (*Inbox, error) {
 	if err != nil {
 		return nil, err
 	}
-	cur, err := s.nudges.Find(ctx, bson.M{"state": bson.M{"$ne": "new"}}, options.Find().SetSort(bson.D{{Key: "created_at", Value: -1}}).SetLimit(30))
+	history, err := db.All[Nudge](ctx, s.db, `SELECT `+nudgeColumns+` FROM ledger.nudges WHERE user_id = $1 AND state <> 'new' ORDER BY created_at DESC LIMIT 30`, s.db.UserID)
 	if err != nil {
-		return nil, err
-	}
-	history := []Nudge{}
-	if err := cur.All(ctx, &history); err != nil {
 		return nil, err
 	}
 	muted, auto, err := s.muted(ctx, now)
@@ -500,45 +403,34 @@ func (s *Service) Inbox(ctx context.Context, now time.Time) (*Inbox, error) {
 // muted is what the user switched off, plus the kinds they keep dismissing without acting: five or more in 30 days, four in five dismissed, none acted on.
 func (s *Service) muted(ctx context.Context, now time.Time) (all, auto map[string]bool, err error) {
 	all, auto = map[string]bool{}, map[string]bool{}
-	cur, err := s.mutes.Find(ctx, bson.D{})
-	if err != nil {
-		return nil, nil, err
-	}
-	var ms []struct {
-		ID      string `bson:"_id"`
-		Enabled bool   `bson:"enabled"` // set by un-muting a kind that was auto-muted, so it stays on
-	}
-	if err := cur.All(ctx, &ms); err != nil {
-		return nil, nil, err
-	}
 	keep := map[string]bool{}
-	for _, m := range ms {
-		if m.Enabled {
-			keep[m.ID] = true
-		} else {
-			all[m.ID] = true
-		}
-	}
-	stats, err := s.nudges.Aggregate(ctx, mongo.Pipeline{
-		{{Key: "$match", Value: bson.M{"created_at": bson.M{"$gte": now.AddDate(0, 0, -30).UTC()}}}},
-		{{Key: "$group", Value: bson.M{"_id": "$kind", "n": bson.M{"$sum": 1},
-			"gone":  bson.M{"$sum": bson.M{"$cond": bson.A{bson.M{"$eq": bson.A{"$state", "dismissed"}}, 1, 0}}},
-			"acted": bson.M{"$sum": bson.M{"$cond": bson.A{bson.M{"$eq": bson.A{"$state", "acted"}}, 1, 0}}}}}},
+	var kind string
+	var enabled bool // set by un-muting a kind that was auto-muted, so it stays on
+	var n, gone, acted int
+	b := &pgx.Batch{}
+	b.Queue(`SELECT kind, enabled FROM ledger.nudge_mutes WHERE user_id = $1`, s.db.UserID).Query(func(rows pgx.Rows) error {
+		_, err := pgx.ForEachRow(rows, []any{&kind, &enabled}, func() error {
+			if enabled {
+				keep[kind] = true
+			} else {
+				all[kind] = true
+			}
+			return nil
+		})
+		return err
 	})
-	if err != nil {
+	b.Queue(`SELECT kind, count(*), count(*) FILTER (WHERE state = 'dismissed'), count(*) FILTER (WHERE state = 'acted')
+		FROM ledger.nudges WHERE user_id = $1 AND created_at >= $2 GROUP BY kind`, s.db.UserID, now.AddDate(0, 0, -30)).Query(func(rows pgx.Rows) error {
+		_, err := pgx.ForEachRow(rows, []any{&kind, &n, &gone, &acted}, func() error {
+			if ignored(n, gone, acted) && !keep[kind] && !all[kind] && !kinds[kind].urgent {
+				all[kind], auto[kind] = true, true
+			}
+			return nil
+		})
+		return err
+	})
+	if err := s.db.SendBatch(ctx, b).Close(); err != nil {
 		return nil, nil, err
-	}
-	var rows []struct {
-		Kind           string `bson:"_id"`
-		N, Gone, Acted int
-	}
-	if err := stats.All(ctx, &rows); err != nil {
-		return nil, nil, err
-	}
-	for _, r := range rows {
-		if ignored(r.N, r.Gone, r.Acted) && !keep[r.Kind] && !all[r.Kind] && !kinds[r.Kind].urgent {
-			all[r.Kind], auto[r.Kind] = true, true
-		}
 	}
 	return all, auto, nil
 }
@@ -547,30 +439,34 @@ func ignored(n, gone, acted int) bool { return n >= 5 && acted == 0 && gone*5 >=
 
 // SetNudge records what the user did: dismiss, acted (also "log as planned"), or snooze for a day.
 func (s *Service) SetNudge(ctx context.Context, id, action string, now time.Time) error {
-	set := bson.M{}
+	var state string
+	var until *time.Time
 	switch action {
 	case "dismiss":
-		set["state"] = "dismissed"
+		state = "dismissed"
 	case "acted":
-		set["state"] = "acted"
+		state = "acted"
 	case "snooze":
-		set["snoozed_until"] = now.Add(24 * time.Hour).UTC()
+		t := now.Add(24 * time.Hour)
+		until = &t
 	}
-	r, err := s.nudges.UpdateByID(ctx, id, bson.M{"$set": set})
-	if err == nil && r.MatchedCount == 0 {
-		return mongo.ErrNoDocuments
-	}
-	return err
+	return s.db.One(ctx, `UPDATE ledger.nudges SET state = coalesce(nullif($3::text, ''), state), snoozed_until = coalesce($4, snoozed_until)
+		WHERE user_id = $1 AND id = $2`, s.db.UserID, id, state, until)
 }
 
 // SetMute turns a kind off, or back on. Turning one on is remembered, so an ignored kind the user asked for is not auto-muted again.
 func (s *Service) SetMute(ctx context.Context, kind string, muted bool) error {
-	_, err := s.mutes.UpdateByID(ctx, kind, bson.M{"$set": bson.M{"enabled": !muted}}, options.UpdateOne().SetUpsert(true))
+	_, err := s.db.Exec(ctx, `INSERT INTO ledger.nudge_mutes (user_id, kind, enabled) VALUES ($1, $2, $3)
+		ON CONFLICT (user_id, kind) DO UPDATE SET enabled = excluded.enabled`, s.db.UserID, kind, !muted)
 	return err
 }
 
 // Tick runs the rules and delivers what passes the cap. Inserting first means a crash never repeats a message.
 func (s *Service) Tick(ctx context.Context, now time.Time) error {
+	// Old nudges are dropped, so the table stays small however long the app runs.
+	if _, err := s.db.Exec(ctx, `DELETE FROM ledger.nudges WHERE user_id = $1 AND created_at < $2`, s.db.UserID, now.Add(-nudgeKeep)); err != nil {
+		return err
+	}
 	if h := now.In(ist.Loc).Hour(); h < 8 || h >= 22 {
 		return nil // silence is a feature
 	}
@@ -582,41 +478,35 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 	if len(all) == 0 {
 		return nil
 	}
-	ids := make(bson.A, len(all))
+	ids := make([]string, len(all))
 	for i, n := range all {
 		ids[i] = n.ID
 	}
-	cur, err := s.nudges.Find(ctx, bson.M{"_id": bson.M{"$in": ids}}, options.Find().SetProjection(bson.M{"_id": 1}))
-	if err != nil {
-		return err
-	}
-	var have []struct {
-		ID string `bson:"_id"`
-	}
-	if err := cur.All(ctx, &have); err != nil {
-		return err
-	}
 	seen := map[string]bool{}
-	for _, h := range have {
-		seen[h.ID] = true
+	var sent int
+	var id string
+	b := &pgx.Batch{}
+	b.Queue(`SELECT id FROM ledger.nudges WHERE user_id = $1 AND id = ANY($2)`, s.db.UserID, ids).Query(func(rows pgx.Rows) error {
+		_, err := pgx.ForEachRow(rows, []any{&id}, func() error { seen[id] = true; return nil })
+		return err
+	})
+	b.Queue(`SELECT count(*) FROM ledger.nudges WHERE user_id = $1 AND created_at >= $2 AND kind <> $3`, s.db.UserID, ist.Midnight(now), kindWeek).
+		QueryRow(func(row pgx.Row) error { return row.Scan(&sent) })
+	if err := s.db.SendBatch(ctx, b).Close(); err != nil {
+		return err
 	}
 	muted, _, err := s.muted(ctx, now)
 	if err != nil {
 		return err
 	}
-	sent, err := s.nudges.CountDocuments(ctx, bson.M{"created_at": bson.M{"$gte": ist.Midnight(now).UTC()}, "kind": bson.M{"$ne": kindWeek}})
-	if err != nil {
-		return err
-	}
-	for _, n := range pick(all, seen, muted, maxPerDay-int(sent)) {
-		n.CreatedAt = now.UTC()
-		if _, err := s.nudges.InsertOne(ctx, n); err != nil {
-			if mongo.IsDuplicateKeyError(err) {
-				continue
-			}
+	for _, n := range pick(all, seen, muted, maxPerDay-sent) {
+		tag, err := s.db.Exec(ctx, `INSERT INTO ledger.nudges (user_id, `+nudgeColumns+`) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+			ON CONFLICT (user_id, id) DO NOTHING`,
+			s.db.UserID, n.ID, n.Kind, n.Title, n.Body, n.Tone, n.ActionLabel, n.ActionHref, n.Ref, n.StakePaise, n.State, n.SnoozedUntil, now)
+		if err != nil {
 			return err
 		}
-		if kinds[n.Kind].urgent || n.Kind == kindWeek {
+		if tag.RowsAffected() == 1 && (kinds[n.Kind].urgent || n.Kind == kindWeek) {
 			s.push.Push(ctx, n.Title, n.Body, "nudge-"+n.Kind, "/copilot")
 		}
 	}
@@ -669,42 +559,28 @@ func (s *Service) Wants(ctx context.Context, now time.Time) ([]WantView, error) 
 }
 
 func (s *Service) CreateWant(ctx context.Context, w Want, now time.Time) error {
-	if n, err := s.wants.CountDocuments(ctx, bson.D{}); err != nil {
-		return err
-	} else if n >= maxWants {
+	tag, err := s.db.Exec(ctx, `INSERT INTO ledger.wants (user_id, `+wantColumns+`)
+		SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
+		WHERE (SELECT count(*) FROM ledger.wants WHERE user_id = $1) < $13`,
+		s.db.UserID, bson.NewObjectID(), w.Name, w.AmountPaise, w.Need, w.Uses, w.Link, w.RemindAt, w.Status, w.BoughtAt, w.Glad, now, maxWants)
+	if err == nil && tag.RowsAffected() == 0 {
 		return errTooMany
 	}
-	w.ID, w.CreatedAt = bson.NewObjectID(), now.UTC()
-	_, err := s.wants.InsertOne(ctx, w)
 	s.Invalidate()
 	return err
 }
 
 // SetWant moves a want: bought, dropped or parked again, or records whether the user is glad they bought it.
 func (s *Service) SetWant(ctx context.Context, id bson.ObjectID, status string, glad *bool, now time.Time) error {
-	set := bson.M{}
-	if status != "" {
-		set["status"] = status
-		if status == "bought" {
-			set["bought_at"] = now.UTC()
-		}
-	}
-	if glad != nil {
-		set["glad"] = *glad
-	}
-	r, err := s.wants.UpdateByID(ctx, id, bson.M{"$set": set})
-	if err == nil && r.MatchedCount == 0 {
-		return mongo.ErrNoDocuments
-	}
+	err := s.db.One(ctx, `UPDATE ledger.wants SET status = coalesce(nullif($3::text, ''), status),
+			bought_at = CASE WHEN $3::text = 'bought' THEN $4 ELSE bought_at END, glad = coalesce($5, glad)
+		WHERE user_id = $1 AND id = $2`, s.db.UserID, id, status, now, glad)
 	s.Invalidate()
 	return err
 }
 
 func (s *Service) DeleteWant(ctx context.Context, id bson.ObjectID) error {
-	r, err := s.wants.DeleteOne(ctx, bson.M{"_id": id})
-	if err == nil && r.DeletedCount == 0 {
-		return mongo.ErrNoDocuments
-	}
+	err := s.db.One(ctx, `DELETE FROM ledger.wants WHERE user_id = $1 AND id = $2`, s.db.UserID, id)
 	s.Invalidate()
 	return err
 }

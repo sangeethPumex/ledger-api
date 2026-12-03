@@ -12,18 +12,18 @@
 
 ## What it does
 
-- **Parses bank SMS into transactions.** [ledger-api](../ledger-api) stores raw messages in MongoDB. This service watches for new ones (a change stream), asks an LLM to extract the amount, vendor and category, and files them as transactions.
+- **Parses bank SMS into transactions.** [ledger-api](../ledger-api) stores raw messages in Postgres. This service checks for new ones every 30 seconds, asks an LLM to extract the amount, vendor and category, and files them as transactions.
 - **Tracks the whole picture.** Accounts, credit cards, EMIs and loans, mutual funds, stocks, mandates, debts, budgets and net-worth snapshots.
 - **Looks after you.** A copilot runs rules every 15 minutes and raises nudges. It also does price alerts, vehicle paper reminders and push notifications (Web Push).
 - **Answers questions.** The dashboard chat uses an LLM over your own data.
-- **One backend, one database per person.** The `X-API-Key` header picks whose cluster answers. Nobody can reach anyone else's data.
+- **One backend, one database, many people.** The `X-API-Key` header picks the user, and every query is limited to that user's rows.
 
 ## Stack
 
 | | |
 |---|---|
 | Language | Go 1.26, standard library `net/http` |
-| Database | MongoDB (Atlas), driver v2, one cluster per person |
+| Database | Postgres (Neon works), pgx v5, schema `ledger` |
 | LLM | Gemini (parsing and chat), via an OpenAI-style client in `internal/nim` |
 | Market data | Yahoo chart API (stocks), mutual fund NAVs |
 | Files | S3 (vehicle papers and photos), optional |
@@ -36,8 +36,10 @@ cmd/
   backend/      the server (this is what runs in production)
   importcard/   one-off: import card data from an old database
   importstmt/   one-off: import bank statements
+  mongo2pg/     one-off: copy an old MongoDB install into Postgres
   vapidgen/     prints a fresh VAPID key pair
 internal/
+  db/           connection pool, per-user handle, numbered migrations
   middleware/   API key check and the per-person router
   module/<x>/   one folder per feature: model, service, controller, routes
   nim/          LLM client
@@ -45,7 +47,7 @@ internal/
 docs/           README assets
 ```
 
-Every module follows the same shape: `Service` (logic and Mongo), `Controller` (HTTP), `RegisterRoutes`. They are wired in `build()` in [cmd/backend/main.go](cmd/backend/main.go), once per person.
+Every module follows the same shape: `Service` (logic and SQL), `Controller` (HTTP), `RegisterRoutes`. They are wired in `build()` in [cmd/backend/main.go](cmd/backend/main.go), once per person.
 
 ## Quick start
 
@@ -60,28 +62,36 @@ Tests:
 
 ```bash
 go test ./...
+DATABASE_TEST_URL=<throwaway Postgres> go test -p 1 ./...   # also runs the integration tests; never point it at live data
 ```
 
 ## Configuration
 
 Settings come from the environment, and a `.env` file in the working directory is loaded if present (real environment variables win).
 
-### Per person
+### People
 
-The names come from `PEOPLE` (comma-separated, default `ME`). A person is switched on when `<NAME>_SECRET` is set. To add someone, add their name to `PEOPLE` and set the variables below.
+People are rows of `ledger.users`. The server creates the table on its first start (and exits, because nobody can sign in yet). Add a row, then restart; the same applies after any later change to the table.
 
-| Variable | Required | Meaning |
-|---|---|---|
-| `<NAME>_SECRET` | yes | Their API key. Sent as `X-API-Key`. Must be unique per person. |
-| `<NAME>_MONGODB_URI` | yes | Their Atlas connection string |
-| `<NAME>_MONGODB_DB` | yes | Database name, e.g. `ledger` |
-| `<NAME>_HOLDER` | yes | Name on their bank accounts, so moves between own accounts read as transfers |
-| `<NAME>_PARSE_HINT` | no | Extra SMS-parsing rules for the LLM |
+```sql
+INSERT INTO ledger.users (name, holder, api_key_hash, ingest_key_hash)
+VALUES ('me', 'NAME ON BANK ACCOUNT',
+        sha256(convert_to('<web app key>', 'UTF8')),
+        sha256(convert_to('<phone ingest key>', 'UTF8')));
+```
+
+| Column | Meaning |
+|---|---|
+| `api_key_hash` | sha256 of the key the web app sends as `X-API-Key`. NULL switches the person off |
+| `ingest_key_hash` | sha256 of the key the phone sends to `ledger-api`. May be the same key |
+| `holder` | Name on their bank accounts, so moves between own accounts read as transfers |
+| `parse_hint` | Optional extra SMS-parsing rules for the LLM |
 
 ### Shared
 
 | Variable | Required | Meaning |
 |---|---|---|
+| `DATABASE_URL` | yes | Postgres connection string |
 | `PORT` | yes | HTTP port (the Dockerfile exposes 8081) |
 | `GEMINI_MIN_GAP_SECONDS` | no | Spacing between Gemini parse calls (default 6, decimals allowed). Lower it only if your Gemini rate limit allows |
 | `KRUTRIM_API_KEY` | no | parse messages with Krutrim (OpenAI-style) instead of Gemini; `KRUTRIM_MODEL` (default `Meta-Llama-3.3-70B-Instruct`) and `KRUTRIM_MIN_GAP_SECONDS` (default 6) tune it |
@@ -99,16 +109,7 @@ PORT=8081
 GEMINI_API_KEY=...
 GEMINI_MODEL=gemini-2.5-flash
 
-PEOPLE=ME,PARTNER
-ME_SECRET=<long random string>
-ME_MONGODB_URI=mongodb+srv://<user>:<password>@<cluster>/?retryWrites=true&w=majority
-ME_MONGODB_DB=ledger
-ME_HOLDER=<NAME ON BANK ACCOUNT>
-
-PARTNER_SECRET=<a different long random string>
-PARTNER_MONGODB_URI=...
-PARTNER_MONGODB_DB=ledger
-PARTNER_HOLDER=...
+DATABASE_URL=postgres://<user>:<password>@<host>/<database>?sslmode=require
 ```
 
 > Never commit real keys or passwords. If a secret has been shared or committed, rotate it.
@@ -140,7 +141,7 @@ Routes are registered in each module's `RegisterRoutes`, so that is the source o
 
 | Job | How often |
 |---|---|
-| Parse new raw messages | on insert (change stream), plus a catch-up on start |
+| Parse new raw messages | checked every 30 s, plus a catch-up on start |
 | Copilot rules | every 15 min and after each parsed message |
 | Net-worth snapshot | every 15 min |
 | Price alerts | every 5 min |
@@ -157,7 +158,7 @@ With `CLOUDWATCH_LOG_GROUP` set, the server also sends JSON events to that log g
 | `log` | Every log line |
 | `request` | Method, path, query, headers, status, time taken, request and response bodies |
 | `outbound` | Calls to other services: host, status, time to response headers |
-| `mongo` | Database command, collection, time taken (successful `getMore` is skipped) |
+| `postgres` | Database queries and how long they took |
 | `worker` | Each background job run and how long it took |
 | `runtime` | Once a minute: memory and heap, goroutines, threads, GC and scheduler metrics |
 
@@ -197,9 +198,19 @@ The image is a small static binary on Alpine and runs as a non-root user. Settin
 
 ## Deploying
 
-- Allow the server's IP in **Atlas, Network Access**, for every person's cluster. The service pings each cluster at startup and exits if one is unreachable.
+- Set `DATABASE_URL`. The server applies pending migrations at startup and exits if the database is unreachable.
 - Put a reverse proxy (nginx) in front and forward to `127.0.0.1:$PORT`.
-- A **502 from nginx** means the process is not running or the port does not match. Check `ss -ltnp | grep <PORT>` and the process logs. A missing variable or an unreachable cluster stops the server at startup with a clear message.
+- A **502 from nginx** means the process is not running or the port does not match. Check `ss -ltnp | grep <PORT>` and the process logs. A missing variable or an unreachable database stops the server at startup with a clear message.
+
+## Moving from MongoDB
+
+With the old `<NAME>_SECRET`, `<NAME>_MONGODB_URI`, `<NAME>_MONGODB_DB`, `<NAME>_HOLDER` and `<NAME>_PARSE_HINT` still in `.env`:
+
+```bash
+DATABASE_URL=postgres://... go run ./cmd/mongo2pg
+```
+
+It only reads MongoDB, creates the users (each `<NAME>_SECRET` becomes both keys), fills the tables in one transaction and checks counts and money totals. Run it at cutover, after MongoDB stops receiving writes. Once the tables hold rows it needs `-replace`, which discards whatever was written to Postgres since.
 
 ## Related
 

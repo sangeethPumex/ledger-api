@@ -3,13 +3,13 @@
 package debts
 
 import (
+	"errors"
+	"ledger-backend/internal/db"
 	"net/http"
 	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"ledger-backend/internal/httpx"
 )
@@ -17,14 +17,14 @@ import (
 const Collection = "debts"
 
 type Debt struct {
-	ID          bson.ObjectID `bson:"_id" json:"id"`
-	Person      string        `bson:"person" json:"person"`
-	Group       string        `bson:"group,omitempty" json:"group,omitempty"` // the UPI app's group name
-	Source      string        `bson:"source" json:"source"`                   // GPay, PhonePe, Paytm, UPI, Cash, Other
-	Note        string        `bson:"note,omitempty" json:"note,omitempty"`
-	AmountPaise int64         `bson:"amount_paise" json:"amount_paise"`
-	PaidAt      *time.Time    `bson:"paid_at,omitempty" json:"paid_at,omitempty"`
-	CreatedAt   time.Time     `bson:"created_at" json:"created_at"`
+	ID          bson.ObjectID `json:"id" db:"id"`
+	Person      string        `json:"person" db:"person"`
+	Group       string        `json:"group,omitempty" db:"group_name"` // the UPI app's group name
+	Source      string        `json:"source" db:"source"`              // GPay, PhonePe, Paytm, UPI, Cash, Other
+	Note        string        `json:"note,omitempty" db:"note"`
+	AmountPaise int64         `json:"amount_paise" db:"amount_paise"`
+	PaidAt      *time.Time    `json:"paid_at,omitempty" db:"paid_at"`
+	CreatedAt   time.Time     `json:"created_at" db:"created_at"`
 }
 
 type Input struct {
@@ -46,9 +46,9 @@ func Clean(in *Input) string {
 	return ""
 }
 
-type Service struct{ col *mongo.Collection }
+type Service struct{ db *db.DB }
 
-func NewService(db *mongo.Database) *Service { return &Service{db.Collection(Collection)} }
+func NewService(d *db.DB) *Service { return &Service{d} }
 
 type Controller struct{ svc *Service }
 
@@ -78,7 +78,9 @@ func (c *Controller) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d := Debt{ID: bson.NewObjectID(), Person: in.Person, Group: in.Group, Source: in.Source, Note: in.Note, AmountPaise: in.AmountPaise, CreatedAt: time.Now().UTC()}
-	if _, err := c.svc.col.InsertOne(r.Context(), d); err != nil {
+	pg := c.svc.db
+	if _, err := pg.Exec(r.Context(), `INSERT INTO ledger.debts (user_id, id, person, group_name, source, note, amount_paise, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, pg.UserID, d.ID, d.Person, d.Group, d.Source, d.Note, d.AmountPaise, d.CreatedAt); err != nil {
 		httpx.Err(w, 500, "could not save")
 		return
 	}
@@ -86,11 +88,8 @@ func (c *Controller) create(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Controller) list(w http.ResponseWriter, r *http.Request) {
-	cur, err := c.svc.col.Find(r.Context(), bson.M{}, options.Find().SetSort(bson.D{{Key: "created_at", Value: -1}}).SetLimit(1000))
-	out := []Debt{}
-	if err == nil {
-		err = cur.All(r.Context(), &out)
-	}
+	out, err := db.All[Debt](r.Context(), c.svc.db, `SELECT id, person, group_name, source, note, amount_paise, paid_at, created_at
+		FROM ledger.debts WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1000`, c.svc.db.UserID)
 	if err != nil {
 		httpx.Err(w, 500, "could not list")
 		return
@@ -110,16 +109,16 @@ func (c *Controller) setPaid(w http.ResponseWriter, r *http.Request) {
 	if !httpx.Decode(w, r, &req) {
 		return
 	}
-	upd := bson.M{"$unset": bson.M{"paid_at": ""}}
+	var at *time.Time
 	if req.Paid {
-		upd = bson.M{"$set": bson.M{"paid_at": time.Now().UTC()}}
+		now := time.Now().UTC()
+		at = &now
 	}
-	res, err := c.svc.col.UpdateByID(r.Context(), id, upd)
-	switch {
+	switch err := c.svc.db.One(r.Context(), `UPDATE ledger.debts SET paid_at = $3 WHERE user_id = $1 AND id = $2`, c.svc.db.UserID, id, at); {
+	case errors.Is(err, db.ErrNotFound):
+		httpx.Err(w, 404, "not found")
 	case err != nil:
 		httpx.Err(w, 500, "could not update")
-	case res.MatchedCount == 0:
-		httpx.Err(w, 404, "not found")
 	default:
 		w.WriteHeader(204)
 	}
@@ -130,7 +129,7 @@ func (c *Controller) delete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if _, err := c.svc.col.DeleteOne(r.Context(), bson.M{"_id": id}); err != nil {
+	if _, err := c.svc.db.Exec(r.Context(), `DELETE FROM ledger.debts WHERE user_id = $1 AND id = $2`, c.svc.db.UserID, id); err != nil {
 		httpx.Err(w, 500, "could not delete")
 		return
 	}

@@ -2,13 +2,12 @@ package snapshots
 
 import (
 	"context"
-	"errors"
+	"github.com/jackc/pgx/v5"
+	"ledger-backend/internal/db"
 	"log"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"ledger-backend/internal/cwlog"
 	"ledger-backend/internal/ist"
@@ -18,12 +17,10 @@ import (
 	"ledger-backend/internal/module/funds"
 	"ledger-backend/internal/module/profile"
 	"ledger-backend/internal/module/stocks"
-	"ledger-backend/internal/spend"
 )
 
 type Service struct {
-	col      *mongo.Collection
-	txs      *mongo.Collection // owned by the transactions module; read only
+	db       *db.DB
 	accounts *accounts.Service
 	cards    *cards.Service
 	emis     *emis.Service
@@ -32,13 +29,8 @@ type Service struct {
 	profile  *profile.Service
 }
 
-func NewService(ctx context.Context, db *mongo.Database, a *accounts.Service, c *cards.Service, e *emis.Service, f *funds.Service, st *stocks.Service, p *profile.Service) (*Service, error) {
-	return &Service{col: db.Collection(Collection), txs: db.Collection("transactions"), accounts: a, cards: c, emis: e, funds: f, stocks: st, profile: p}, nil
-}
-
-// dayExpr is the IST date of a time field, as a Mongo expression.
-func dayExpr(field string) bson.M {
-	return bson.M{"$dateToString": bson.M{"format": "%Y-%m-%d", "date": field, "timezone": "Asia/Kolkata"}}
+func NewService(d *db.DB, a *accounts.Service, c *cards.Service, e *emis.Service, f *funds.Service, st *stocks.Service, p *profile.Service) *Service {
+	return &Service{db: d, accounts: a, cards: c, emis: e, funds: f, stocks: st, profile: p}
 }
 
 type total struct {
@@ -46,85 +38,53 @@ type total struct {
 	n     int
 }
 
-// sumByDay groups the documents the pipeline yields by IST day of occurred_at: their amount_paise and how many there were.
-func (s *Service) sumByDay(ctx context.Context, pipe mongo.Pipeline) (map[string]total, error) {
-	pipe = append(pipe, bson.D{{Key: "$group", Value: bson.M{"_id": dayExpr("$occurred_at"), "paise": bson.M{"$sum": "$amount_paise"}, "n": bson.M{"$sum": 1}}}})
-	cur, err := s.txs.Aggregate(ctx, pipe)
+type activity struct{ spent, income, card map[string]total }
+
+// activity totals spending, income and card-bill payments per IST day over [from, to), in one query however many days.
+func (s *Service) activity(ctx context.Context, from, to time.Time) (*activity, error) {
+	a := activity{map[string]total{}, map[string]total{}, map[string]total{}}
+	rows, err := s.db.Query(ctx, `SELECT kind, to_char(occurred_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), sum(paise)::bigint, count(*)
+		FROM (
+			SELECT 'spent' AS kind, occurred_at, paise FROM ledger.spend WHERE user_id = $1 AND occurred_at >= $2 AND occurred_at < $3
+			UNION ALL
+			SELECT 'income', occurred_at, amount_paise FROM ledger.transactions
+			WHERE user_id = $1 AND occurred_at >= $2 AND occurred_at < $3 AND type = 'income' AND direction <> 'debit'
+			UNION ALL
+			SELECT 'card', occurred_at, amount_paise FROM ledger.transactions
+			WHERE user_id = $1 AND occurred_at >= $2 AND occurred_at < $3 AND type = 'card_bill_payment' AND direction <> 'credit'
+		) x GROUP BY 1, 2`, s.db.UserID, from.UTC(), to.UTC())
 	if err != nil {
 		return nil, err
 	}
-	var rows []struct {
-		Day   string `bson:"_id"`
-		Paise int64  `bson:"paise"`
-		N     int    `bson:"n"`
-	}
-	if err := cur.All(ctx, &rows); err != nil {
-		return nil, err
-	}
-	out := make(map[string]total, len(rows))
-	for _, r := range rows {
-		out[r.Day] = total{r.Paise, r.N}
-	}
-	return out, nil
-}
-
-type activity struct{ spent, income, card map[string]total }
-
-// activity totals spending, income and card-bill payments per day over [from, to). Three aggregations, however many days.
-func (s *Service) activity(ctx context.Context, from, to time.Time) (*activity, error) {
-	window := bson.M{"$gte": from.UTC(), "$lt": to.UTC()}
-	var a activity
-	var err error
-	if a.spent, err = s.sumByDay(ctx, append(mongo.Pipeline{{{Key: "$match", Value: spend.Match(from, to)}}}, spend.Net()...)); err != nil {
-		return nil, err
-	}
-	if a.income, err = s.sumByDay(ctx, mongo.Pipeline{{{Key: "$match", Value: bson.M{"occurred_at": window, "type": "income", "direction": bson.M{"$ne": "debit"}}}}}); err != nil {
-		return nil, err
-	}
-	if a.card, err = s.sumByDay(ctx, mongo.Pipeline{{{Key: "$match", Value: bson.M{"occurred_at": window, "type": "card_bill_payment", "direction": bson.M{"$ne": "credit"}}}}}); err != nil {
-		return nil, err
-	}
-	return &a, nil
+	var kind, day string
+	var t total
+	into := map[string]map[string]total{"spent": a.spent, "income": a.income, "card": a.card}
+	_, err = pgx.ForEachRow(rows, []any{&kind, &day, &t.paise, &t.n}, func() error { into[kind][day] = t; return nil })
+	return &a, err
 }
 
 // deltas is each account's net movement per IST day (by arrival time) before `to`, counting only transactions on or after the account's
 // opening, the same rule as the live balance.
-func (s *Service) deltas(ctx context.Context, accs []accounts.Account, to time.Time) (map[bson.ObjectID]map[string]int64, error) {
-	out := map[bson.ObjectID]map[string]int64{}
-	if len(accs) == 0 {
-		return out, nil
-	}
-	ids, opened := make(bson.A, len(accs)), make(bson.A, len(accs))
-	for i, a := range accs {
-		ids[i] = a.ID
-		opened[i] = bson.M{"account_id": a.ID, "_at": bson.M{"$gte": a.OpeningAt}}
-	}
-	cur, err := s.txs.Aggregate(ctx, mongo.Pipeline{
-		{{Key: "$match", Value: bson.M{"account_id": bson.M{"$in": ids}}}},
-		{{Key: "$addFields", Value: bson.M{"_at": bson.M{"$ifNull": bson.A{"$received_at", "$occurred_at"}}}}},
-		{{Key: "$match", Value: bson.M{"_at": bson.M{"$lt": to.UTC()}, "$or": opened}}},
-		{{Key: "$group", Value: bson.M{"_id": bson.M{"acc": "$account_id", "day": dayExpr("$_at")}, "net": bson.M{"$sum": accounts.SignedExpr()}}}},
-	})
+func (s *Service) deltas(ctx context.Context, to time.Time) (map[bson.ObjectID]map[string]int64, error) {
+	rows, err := s.db.Query(ctx, `SELECT t.account_id, to_char(t.received_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), sum(t.signed_paise)::bigint
+		FROM ledger.accounts a
+		JOIN ledger.transactions t ON t.user_id = a.user_id AND t.account_id = a.id AND t.received_at >= a.opening_at AND t.received_at < $2
+		WHERE a.user_id = $1 GROUP BY 1, 2`, s.db.UserID, to.UTC())
 	if err != nil {
 		return nil, err
 	}
-	var rows []struct {
-		ID struct {
-			Acc bson.ObjectID `bson:"acc"`
-			Day string        `bson:"day"`
-		} `bson:"_id"`
-		Net int64 `bson:"net"`
-	}
-	if err := cur.All(ctx, &rows); err != nil {
-		return nil, err
-	}
-	for _, r := range rows {
-		if out[r.ID.Acc] == nil {
-			out[r.ID.Acc] = map[string]int64{}
+	out := map[bson.ObjectID]map[string]int64{}
+	var acc bson.ObjectID
+	var day string
+	var net int64
+	_, err = pgx.ForEachRow(rows, []any{&acc, &day, &net}, func() error {
+		if out[acc] == nil {
+			out[acc] = map[string]int64{}
 		}
-		out[r.ID.Acc][r.ID.Day] = r.Net
-	}
-	return out, nil
+		out[acc][day] = net
+		return nil
+	})
+	return out, err
 }
 
 func midnight(day string) time.Time {
@@ -160,7 +120,7 @@ func (s *Service) history(ctx context.Context, days []string) ([]Snapshot, error
 	if err != nil {
 		return nil, err
 	}
-	dl, err := s.deltas(ctx, accs, end)
+	dl, err := s.deltas(ctx, end)
 	if err != nil {
 		return nil, err
 	}
@@ -271,16 +231,26 @@ func (s *Service) live(ctx context.Context, now time.Time) (*Snapshot, error) {
 	return sn, nil
 }
 
+// put writes each day's row and its account balances, replacing what was there; all or nothing, in one round trip.
 func (s *Service) put(ctx context.Context, snaps ...Snapshot) error {
 	if len(snaps) == 0 {
 		return nil
 	}
-	ops := make([]mongo.WriteModel, len(snaps))
-	for i, sn := range snaps {
-		ops[i] = mongo.NewReplaceOneModel().SetFilter(bson.M{"_id": sn.Date}).SetReplacement(sn).SetUpsert(true)
+	b := &pgx.Batch{}
+	for _, n := range snaps {
+		b.Queue(`DELETE FROM ledger.daily_snapshots WHERE user_id = $1 AND day = $2::text::date`, s.db.UserID, n.Date) // takes its accounts with it
+		b.Queue(`INSERT INTO ledger.daily_snapshots (user_id, day, cash_paise, stocks_invested_paise, stocks_value_paise, mf_invested_paise, mf_value_paise,
+				other_invested_paise, other_value_paise, invested_paise, investments_paise, net_worth_paise, owed_paise, card_used_paise, spent_paise,
+				spent_month_paise, spend_txns, income_paise, card_payments_paise, valuation, source, updated_at)
+			VALUES ($1, $2::text::date, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)`,
+			s.db.UserID, n.Date, n.Cash, n.Stocks.Invested, n.Stocks.Value, n.MF.Invested, n.MF.Value, n.Other.Invested, n.Other.Value, n.Invested,
+			n.Investments, n.NetWorth, n.Owed, n.CardUsed, n.Spent, n.SpentMonth, n.SpendTxns, n.Income, n.CardPayments, n.Valuation, n.Source, n.UpdatedAt)
+		for i, a := range n.Accounts {
+			b.Queue(`INSERT INTO ledger.snapshot_accounts (user_id, day, account_id, position, name, bank, last4, paise) VALUES ($1, $2::text::date, $3, $4, $5, $6, $7, $8)`,
+				s.db.UserID, n.Date, a.ID, i, a.Name, a.Bank, a.Last4, a.Paise)
+		}
 	}
-	_, err := s.col.BulkWrite(ctx, ops)
-	return err
+	return s.db.SendBatch(ctx, b).Close()
 }
 
 // FirstDay is the earliest day worth a row: the first transaction or account opening, but never before StartDay. "" when there is no data.
@@ -295,15 +265,12 @@ func (s *Service) FirstDay(ctx context.Context, now time.Time) (string, error) {
 			first = d
 		}
 	}
-	var t struct {
-		At time.Time `bson:"received_at"`
-	}
-	err = s.txs.FindOne(ctx, bson.D{}, options.FindOne().SetSort(bson.D{{Key: "received_at", Value: 1}}).SetProjection(bson.M{"received_at": 1})).Decode(&t)
-	if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
+	var at *time.Time
+	if err := s.db.QueryRow(ctx, `SELECT min(received_at) FROM ledger.transactions WHERE user_id = $1`, s.db.UserID).Scan(&at); err != nil {
 		return "", err
 	}
-	if err == nil && !t.At.IsZero() {
-		if d := Day(t.At); first == "" || d < first {
+	if at != nil {
+		if d := Day(*at); first == "" || d < first {
 			first = d
 		}
 	}
@@ -324,12 +291,8 @@ func (s *Service) Backfill(ctx context.Context, from, to string, force bool, now
 	if len(days) == 0 {
 		return 0, nil
 	}
-	cur, err := s.col.Find(ctx, bson.M{"_id": bson.M{"$gte": days[0], "$lte": days[len(days)-1]}}, options.Find().SetProjection(bson.M{"source": 1}))
+	have, err := s.Range(ctx, days[0], days[len(days)-1])
 	if err != nil {
-		return 0, err
-	}
-	var have []Snapshot
-	if err := cur.All(ctx, &have); err != nil {
 		return 0, err
 	}
 	src := map[string]string{}
@@ -371,20 +334,21 @@ func (s *Service) Finalize(ctx context.Context, day string) error {
 		return err
 	}
 	sn := built[0]
-	var old Snapshot
-	switch err := s.col.FindOne(ctx, bson.M{"_id": day}).Decode(&old); {
-	case err == nil && old.Source == SourceLive:
-		sn.Stocks, sn.MF, sn.Other, sn.Owed, sn.CardUsed, sn.Valuation, sn.Source = old.Stocks, old.MF, old.Other, old.Owed, old.CardUsed, old.Valuation, old.Source
-		sn.Seal()
-	case err != nil && !errors.Is(err, mongo.ErrNoDocuments):
+	old, err := s.Range(ctx, day, day)
+	if err != nil {
 		return err
+	}
+	if len(old) == 1 && old[0].Source == SourceLive {
+		o := old[0]
+		sn.Stocks, sn.MF, sn.Other, sn.Owed, sn.CardUsed, sn.Valuation, sn.Source = o.Stocks, o.MF, o.Other, o.Owed, o.CardUsed, o.Valuation, o.Source
+		sn.Seal()
 	}
 	return s.put(ctx, sn)
 }
 
 // Tick keeps the table current: fills any missing past days, settles yesterday once, and rewrites today from live figures.
 func (s *Service) Tick(ctx context.Context, now time.Time) error {
-	if _, err := s.col.DeleteMany(ctx, bson.M{"_id": bson.M{"$lt": StartDay}}); err != nil { // rows from before the statements began
+	if _, err := s.db.Exec(ctx, `DELETE FROM ledger.daily_snapshots WHERE user_id = $1 AND day < $2::text::date`, s.db.UserID, StartDay); err != nil { // rows from before the statements began
 		return err
 	}
 	yday := Day(now.AddDate(0, 0, -1))
@@ -396,8 +360,11 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 		if _, err := s.Backfill(ctx, first, yday, false, now); err != nil {
 			return err
 		}
-		var y Snapshot
-		if err := s.col.FindOne(ctx, bson.M{"_id": yday}).Decode(&y); err == nil && y.UpdatedAt.Before(ist.Midnight(now)) {
+		y, err := s.Range(ctx, yday, yday)
+		if err != nil {
+			return err
+		}
+		if len(y) == 1 && y[0].UpdatedAt.Before(ist.Midnight(now)) {
 			if err := s.Finalize(ctx, yday); err != nil { // yesterday's last live write was before midnight: settle it once
 				return err
 			}
@@ -434,10 +401,14 @@ func (s *Service) Run(ctx context.Context, every time.Duration) {
 // Range lists the rows from..to inclusive, oldest first.
 func (s *Service) Range(ctx context.Context, from, to string) ([]Snapshot, error) {
 	from = max(from, StartDay)
-	cur, err := s.col.Find(ctx, bson.M{"_id": bson.M{"$gte": from, "$lte": to}}, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}))
-	if err != nil {
-		return nil, err
-	}
-	out := []Snapshot{}
-	return out, cur.All(ctx, &out)
+	return db.All[Snapshot](ctx, s.db, `SELECT d.day::text AS date, d.cash_paise AS cash,
+			json_build_object('investedPaise', d.stocks_invested_paise, 'valuePaise', d.stocks_value_paise) AS stocks,
+			json_build_object('investedPaise', d.mf_invested_paise, 'valuePaise', d.mf_value_paise) AS mf,
+			json_build_object('investedPaise', d.other_invested_paise, 'valuePaise', d.other_value_paise) AS other,
+			d.invested_paise AS invested, d.investments_paise AS investments, d.net_worth_paise AS net_worth, d.owed_paise AS owed,
+			d.card_used_paise AS card_used, d.spent_paise AS spent, d.spent_month_paise AS spent_month, d.spend_txns, d.income_paise AS income,
+			d.card_payments_paise AS card_payments, d.valuation, d.source, d.updated_at,
+			coalesce((SELECT json_agg(json_build_object('id', a.account_id, 'name', a.name, 'bank', a.bank, 'last4', a.last4, 'paise', a.paise) ORDER BY a.position)
+				FROM ledger.snapshot_accounts a WHERE a.user_id = d.user_id AND a.day = d.day), '[]') AS accounts
+		FROM ledger.daily_snapshots d WHERE d.user_id = $1 AND d.day BETWEEN $2::text::date AND $3::text::date ORDER BY d.day`, s.db.UserID, from, to)
 }

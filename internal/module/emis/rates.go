@@ -42,36 +42,35 @@ func (s *Service) AddRate(ctx context.Context, id bson.ObjectID, req RateReq, no
 	if req.Rate <= 0 || req.Rate > 100 {
 		return "rate must be above 0 and at most 100", nil
 	}
-	e, err := s.get(ctx, id)
-	if err != nil {
-		return "", err
-	}
-	if e.Kind != "loan" {
-		return "only loans have an interest rate", nil
-	}
-	setRates(e, RateChange{From: req.From, Rate: req.Rate}, now)
-	return "", s.save(ctx, e)
+	err = s.modify(ctx, id, func(e *Emi) (bool, error) {
+		if e.Kind != "loan" {
+			msg = "only loans have an interest rate"
+			return false, nil
+		}
+		setRates(e, RateChange{From: req.From, Rate: req.Rate}, now)
+		return true, nil
+	})
+	return msg, err
 }
 
 // RemoveRate deletes a change by its date. The starting rate (no date) cannot be removed.
-func (s *Service) RemoveRate(ctx context.Context, id bson.ObjectID, from string, now time.Time) (bool, error) {
-	e, err := s.get(ctx, id)
-	if err != nil {
-		return false, err
-	}
-	kept := e.Rates[:0:0]
-	for _, r := range e.Rates {
-		if r.From != from || from == "" {
-			kept = append(kept, r)
+func (s *Service) RemoveRate(ctx context.Context, id bson.ObjectID, from string, now time.Time) (did bool, err error) {
+	err = s.modify(ctx, id, func(e *Emi) (bool, error) {
+		kept := e.Rates[:0:0]
+		for _, r := range e.Rates {
+			if r.From != from || from == "" {
+				kept = append(kept, r)
+			}
 		}
-	}
-	if len(kept) == len(e.Rates) {
-		return false, nil
-	}
-	e.Rates = kept
-	if len(kept) > 0 {
-		cur := rateOn(&Emi{Rate: &kept[0].Rate, Rates: kept}, ist.Midnight(now).Format(day))
-		e.Rate = &cur
-	}
-	return true, s.save(ctx, e)
+		if len(kept) == len(e.Rates) {
+			return false, nil
+		}
+		e.Rates, did = kept, true
+		if len(kept) > 0 {
+			cur := rateOn(&Emi{Rate: &kept[0].Rate, Rates: kept}, ist.Midnight(now).Format(day))
+			e.Rate = &cur
+		}
+		return true, nil
+	})
+	return did, err
 }

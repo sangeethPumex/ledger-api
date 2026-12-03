@@ -1,11 +1,10 @@
 package alerts
 
 import (
+	"ledger-backend/internal/db"
 	"log"
 	"net/http"
 	"time"
-
-	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"ledger-backend/internal/httpx"
 )
@@ -51,7 +50,7 @@ func (c *Controller) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch err := c.svc.Delete(r.Context(), id); {
-	case err == mongo.ErrNoDocuments:
+	case err == db.ErrNotFound:
 		httpx.Err(w, 404, "alert not found")
 	case err != nil:
 		httpx.Err(w, 500, "could not delete alert")

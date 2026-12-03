@@ -40,8 +40,8 @@ func (e ErrPatch) Error() string { return string(e) }
 // (card nil with clearCard false leaves the link alone). Pure.
 // A card link needs that category, so moving a transaction out of it drops the link. Linking turns the type into card_bill_payment so the
 // payment is not counted as spending, and unlinking puts the parsed type back.
-func planPatch(t Transaction, cp bson.ObjectID, cat, card *bson.ObjectID, clearCard bool) (set, unset bson.M, err error) {
-	set, unset = bson.M{}, bson.M{}
+func planPatch(t Transaction, cp bson.ObjectID, cat, card *bson.ObjectID, clearCard bool) (set, unset map[string]any, err error) {
+	set, unset = map[string]any{}, map[string]any{}
 	newCat := t.CategoryID
 	if cat != nil {
 		newCat = cat
@@ -77,13 +77,13 @@ func planPatch(t Transaction, cp bson.ObjectID, cat, card *bson.ObjectID, clearC
 
 // planOwed works out the update for the owed fields of t. Pure.
 // Owed needs money going out, a name, and no more than the payment itself; repaid can never exceed owed.
-func planOwed(t Transaction, owed *OwedPatch, repaid *int64) (set, unset bson.M, err error) {
-	set, unset = bson.M{}, bson.M{}
+func planOwed(t Transaction, owed *OwedPatch, repaid *int64) (set, unset map[string]any, err error) {
+	set, unset = map[string]any{}, map[string]any{}
 	total, back := t.OwedPaise, t.RepaidPaise
 	if owed != nil {
 		switch {
 		case owed.Paise == 0:
-			return nil, bson.M{"owed_from": "", "owed_paise": "", "repaid_paise": ""}, nil
+			return nil, map[string]any{"owed_from": "", "owed_paise": "", "repaid_paise": ""}, nil
 		case t.Direction == "credit":
 			return nil, nil, ErrPatch("only money going out can be owed back")
 		case owed.Paise < 0 || owed.Paise > t.AmountPaise:
@@ -135,11 +135,9 @@ func planSplits(t Transaction, parts []Split) error {
 
 // Delete removes a transaction (e.g. a duplicate SMS) and its raw message, so nothing re-parses it.
 func (s *Service) Delete(ctx context.Context, id bson.ObjectID) error {
-	var t Transaction
-	if err := s.col.FindOneAndDelete(ctx, bson.M{"_id": id}).Decode(&t); err != nil {
-		return err
-	}
-	return s.raw.Delete(ctx, t.RawID)
+	return s.db.One(ctx, `WITH gone AS (DELETE FROM ledger.transactions WHERE user_id = $1 AND id = $2 RETURNING raw_id),
+		     raw AS (DELETE FROM ledger.raw_transactions r USING gone WHERE r.user_id = $1 AND r.id = gone.raw_id)
+		SELECT 1 FROM gone`, s.db.UserID, id)
 }
 
 func (s *Service) Patch(ctx context.Context, id bson.ObjectID, p Patch) error {
@@ -196,50 +194,47 @@ func (s *Service) Patch(ctx context.Context, id bson.ObjectID, p Patch) error {
 	if cat == nil && card == nil && !clearCard && !hasOwed && p.Splits == nil {
 		return ErrPatch("nothing to change")
 	}
-	var t Transaction
-	if err := s.col.FindOne(ctx, bson.M{"_id": id}).Decode(&t); err != nil {
-		return err
-	}
-	set, unset := bson.M{}, bson.M{}
+	var cp bson.ObjectID
 	if cat != nil || card != nil || clearCard {
-		cp, err := s.categories.CardPaymentsID(ctx)
-		if err != nil {
-			return err
-		}
-		if set, unset, err = planPatch(t, cp, cat, card, clearCard); err != nil {
+		var err error
+		if cp, err = s.categories.CardPaymentsID(ctx); err != nil {
 			return err
 		}
 	}
-	if hasOwed {
-		oset, ounset, err := planOwed(t, p.Owed, p.RepaidPaise)
-		if err != nil {
-			return err
+	return s.change(ctx, id, func(t Transaction) (map[string]any, map[string]any, error) {
+		set, unset := map[string]any{}, map[string]any{}
+		if cat != nil || card != nil || clearCard {
+			var err error
+			if set, unset, err = planPatch(t, cp, cat, card, clearCard); err != nil {
+				return nil, nil, err
+			}
 		}
-		maps.Copy(set, oset)
-		maps.Copy(unset, ounset)
-	}
-	switch {
-	case p.Splits != nil:
-		if err := planSplits(t, parts); err != nil {
-			return err
+		if hasOwed {
+			oset, ounset, err := planOwed(t, p.Owed, p.RepaidPaise)
+			if err != nil {
+				return nil, nil, err
+			}
+			if set == nil {
+				set = map[string]any{}
+			}
+			maps.Copy(set, oset)
+			maps.Copy(unset, ounset)
 		}
-		if len(parts) > 0 {
-			set["splits"] = parts
-		} else {
-			unset["splits"] = ""
+		switch {
+		case p.Splits != nil:
+			if err := planSplits(t, parts); err != nil {
+				return nil, nil, err
+			}
+			if len(parts) > 0 {
+				set["splits"] = parts
+			} else {
+				unset["splits"] = ""
+			}
+		case hasOwed && len(t.Splits) > 0 && p.Owed != nil && p.Owed.Paise > 0:
+			return nil, nil, ErrPatch("remove the split before marking money owed back")
+		case cat != nil && len(t.Splits) > 0:
+			unset["splits"] = "" // picking one category replaces the split
 		}
-	case hasOwed && len(t.Splits) > 0 && p.Owed != nil && p.Owed.Paise > 0:
-		return ErrPatch("remove the split before marking money owed back")
-	case cat != nil && len(t.Splits) > 0:
-		unset["splits"] = "" // picking one category replaces the split
-	}
-	upd := bson.M{}
-	if len(set) > 0 {
-		upd["$set"] = set
-	}
-	if len(unset) > 0 {
-		upd["$unset"] = unset
-	}
-	_, err := s.col.UpdateByID(ctx, id, upd)
-	return err
+		return set, unset, nil
+	})
 }

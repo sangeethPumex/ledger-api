@@ -3,12 +3,10 @@ package dashboard
 import (
 	"context"
 	"errors"
+	"ledger-backend/internal/db"
 	"log"
 	"time"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"golang.org/x/sync/errgroup"
 
 	"ledger-backend/internal/ist"
@@ -16,17 +14,20 @@ import (
 	"ledger-backend/internal/module/snapshots"
 )
 
-// monthDoc is one row of the `networth` collection, keyed by IST month ("2026-09"). The current month's row is rewritten on every
-// dashboard load, so once the month rolls over it holds the last value seen: the month-end. Net worth is cash + investments;
-// money owed is kept beside it, never subtracted. Cash and investments are absent on rows entered by hand; their owed comes from the loan statement.
+// monthDoc is one row of networth_months: an IST month ("2026-09"). The current month's row is rewritten on every dashboard load, so once
+// the month rolls over it holds the last value seen: the month-end. Net worth is cash + investments; money owed is kept beside it, never
+// subtracted. Cash and investments are absent on rows entered by hand; their owed comes from the loan statement.
 type monthDoc struct {
-	ID          string `bson:"_id"`
-	Date        string `bson:"date"`
-	NetWorth    int64  `bson:"net_worth"`
-	Owed        *int64 `bson:"owed,omitempty"`
-	Cash        *int64 `bson:"cash,omitempty"`
-	Investments *int64 `bson:"investments,omitempty"`
+	ID          string `db:"id"`
+	Date        string `db:"date"`
+	NetWorth    int64  `db:"net_worth"`
+	Owed        *int64 `db:"owed"`
+	Cash        *int64 `db:"cash"`
+	Investments *int64 `db:"investments"`
 }
+
+const monthSQL = `SELECT to_char(month, 'YYYY-MM') AS id, recorded_on::text AS date, net_worth_paise AS net_worth, owed_paise AS owed,
+	cash_paise AS cash, investments_paise AS investments FROM ledger.networth_months WHERE user_id = $1 AND month >= $2::text::date`
 
 // NWPoint is one plotted point. Optional fields are absent when the figure was never recorded. Change is against the previous point
 // in the same series (history, then each scenario).
@@ -56,18 +57,20 @@ const projectionMethod = "Rule-based projection from your salary, recent average
 
 func (s *Service) record(ctx context.Context, now time.Time, p Position) error {
 	t := now.In(ist.Loc)
-	_, err := s.months.UpdateOne(ctx, bson.M{"_id": t.Format("2006-01")},
-		bson.M{"$set": bson.M{"date": t.Format("2006-01-02"), "net_worth": p.NetWorth, "owed": p.Liabilities, "cash": p.Cash, "investments": p.Current}},
-		options.UpdateOne().SetUpsert(true))
+	_, err := s.db.Exec(ctx, `INSERT INTO ledger.networth_months (user_id, month, recorded_on, net_worth_paise, owed_paise, cash_paise, investments_paise)
+		VALUES ($1, $2::text::date, $3::text::date, $4, $5, $6, $7)
+		ON CONFLICT (user_id, month) DO UPDATE SET recorded_on = EXCLUDED.recorded_on, net_worth_paise = EXCLUDED.net_worth_paise,
+			owed_paise = EXCLUDED.owed_paise, cash_paise = EXCLUDED.cash_paise, investments_paise = EXCLUDED.investments_paise`,
+		s.db.UserID, t.Format("2006-01")+"-01", t.Format("2006-01-02"), p.NetWorth, p.Liabilities, p.Cash, p.Current)
 	return err
 }
 
 // lastMonthChange is net worth now against the last recorded month-end, if there is one.
 func (s *Service) lastMonthChange(ctx context.Context, now time.Time, current int64) (change int64, since string, ok bool, err error) {
 	t := now.In(ist.Loc)
-	var m monthDoc
-	err = s.months.FindOne(ctx, bson.M{"_id": time.Date(t.Year(), t.Month()-1, 1, 0, 0, 0, 0, ist.Loc).Format("2006-01")}).Decode(&m)
-	if errors.Is(err, mongo.ErrNoDocuments) {
+	prev := time.Date(t.Year(), t.Month()-1, 1, 0, 0, 0, 0, ist.Loc).Format("2006-01-02")
+	m, err := db.Get[monthDoc](ctx, s.db, monthSQL+` AND month = $2::text::date`, s.db.UserID, prev)
+	if errors.Is(err, db.ErrNotFound) {
 		return 0, "", false, nil
 	}
 	return current - m.NetWorth, m.Date, err == nil, err
@@ -154,12 +157,9 @@ func (s *Service) NetWorth(ctx context.Context, months int, now time.Time) (*Net
 		g, gctx = errgroup.WithContext(ctx)
 	)
 	g.Go(func() (err error) { d, err = s.Get(gctx, r, "month", now); return }) // also records this month's row
-	g.Go(func() error {
-		cur, err := s.months.Find(gctx, bson.M{"_id": bson.M{"$gte": start}}, options.Find().SetSort(bson.D{{Key: "_id", Value: 1}}))
-		if err != nil {
-			return err
-		}
-		return cur.All(gctx, &docs)
+	g.Go(func() (err error) {
+		docs, err = db.All[monthDoc](gctx, s.db, monthSQL+` ORDER BY month`, s.db.UserID, start+"-01")
+		return err
 	})
 	g.Go(func() error { daily = s.dailyPoints(gctx, start+"-01", t.Format("2006-01-02")); return nil })
 	if err := g.Wait(); err != nil {

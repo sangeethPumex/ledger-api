@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"crypto/sha256"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -12,7 +13,8 @@ func TestCache(t *testing.T) {
 	calls, status := 0, 200
 	var during func()
 	c := NewCache(time.Minute, "/dashboard")
-	h := APIKey("secret")(c.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	hash := sha256.Sum256([]byte("secret"))
+	h := ByKey([]Tenant{{hash[:], c.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		if during != nil {
 			during()
@@ -20,7 +22,7 @@ func TestCache(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(strconv.Itoa(calls)))
-	})))
+	}))}})
 	do := func(method, url, key string) (int, string) {
 		req := httptest.NewRequest(method, url, nil)
 		req.Header.Set("X-API-Key", key)

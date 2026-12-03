@@ -1,5 +1,5 @@
 // Package stocks tracks what you own (symbol, quantity, buy price, buy date) and values it with quotes from a PriceProvider.
-// Prices are never part of a holding; they live in a small cache collection that is only a fallback and a rate-limit shield.
+// Prices are never part of a holding; they live in a small cache table that is only a fallback and a rate-limit shield.
 package stocks
 
 import (
@@ -22,15 +22,15 @@ const (
 
 // Quote is a symbol's last known price and previous close, in the symbol's own currency (rupees for .NS/.BO).
 type Quote struct {
-	Symbol string `bson:"_id"`
-	Name   string `bson:"name"` // company name; cached with the quote, not part of the holding
+	Symbol string `db:"symbol"`
+	Name   string `db:"name"` // company name; cached with the quote, not part of the holding
 	// Domain is the company website's host (ril.com), used to look up a logo. DomainTried is set once Yahoo was asked,
 	// so a symbol without a website is not re-asked on every refresh.
-	Domain      string    `bson:"domain,omitempty"`
-	DomainTried bool      `bson:"domainTried,omitempty"`
-	Price       float64   `bson:"price"`
-	PrevClose   float64   `bson:"prevClose"`
-	FetchedAt   time.Time `bson:"fetchedAt"`
+	Domain      string    `db:"domain"`
+	DomainTried bool      `db:"domain_tried"`
+	Price       float64   `db:"price"`
+	PrevClose   float64   `db:"prev_close"`
+	FetchedAt   time.Time `db:"fetched_at"`
 }
 
 // PriceProvider returns quotes for the symbols it could price; a missing symbol is simply absent from the map.
@@ -41,12 +41,12 @@ type PriceProvider interface {
 
 // Lot is one purchase. Rupees.
 type Lot struct {
-	ID       bson.ObjectID `json:"id" bson:"_id"`
-	Symbol   string        `json:"symbol" bson:"symbol"` // Yahoo form: RELIANCE.NS, TCS.BO
-	Quantity float64       `json:"quantity" bson:"quantity"`
-	BuyPrice float64       `json:"buyPrice" bson:"buyPrice"`
-	BuyDate  string        `json:"buyDate" bson:"buyDate"`                       // YYYY-MM-DD
-	Platform string        `json:"platform,omitempty" bson:"platform,omitempty"` // broker it was bought on: Groww, Motilal Oswal, Geojit...
+	ID       bson.ObjectID `json:"id" db:"id"`
+	Symbol   string        `json:"symbol" db:"symbol"` // Yahoo form: RELIANCE.NS, TCS.BO
+	Quantity float64       `json:"quantity" db:"quantity"`
+	BuyPrice float64       `json:"buyPrice" db:"buy_price"`
+	BuyDate  string        `json:"buyDate" db:"buy_date"`            // YYYY-MM-DD
+	Platform string        `json:"platform,omitempty" db:"platform"` // broker it was bought on: Groww, Motilal Oswal, Geojit...
 }
 
 type Input struct {

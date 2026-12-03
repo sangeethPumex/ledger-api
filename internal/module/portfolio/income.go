@@ -13,11 +13,11 @@ import (
 
 // Entry is a dividend or interest credit typed in by hand. Rupees.
 type Entry struct {
-	ID     bson.ObjectID `json:"id" bson:"_id"`
-	Date   string        `json:"date" bson:"date"` // YYYY-MM-DD
-	Kind   string        `json:"kind" bson:"kind"` // dividend | interest
-	Source string        `json:"source" bson:"source"`
-	Amount float64       `json:"amount" bson:"amount"`
+	ID     bson.ObjectID `json:"id" db:"id"`
+	Date   string        `json:"date" db:"day"`  // YYYY-MM-DD
+	Kind   string        `json:"kind" db:"kind"` // dividend | interest
+	Source string        `json:"source" db:"source"`
+	Amount float64       `json:"amount" db:"amount"`
 }
 
 type EntryInput struct {
@@ -47,9 +47,9 @@ func (in *EntryInput) Validate(now time.Time) string {
 
 // row is one month's total for a kind, from either the typed entries or the credit SMS.
 type row struct {
-	YM    string  `bson:"ym"`
-	Kind  string  `bson:"kind"`
-	Total float64 `bson:"total"`
+	YM    string  `db:"ym"`
+	Kind  string  `db:"kind"`
+	Total float64 `db:"total"`
 }
 
 type Month struct {

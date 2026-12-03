@@ -3,16 +3,16 @@ package cwlog
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"regexp"
 	"runtime/metrics"
 	"strings"
-	"sync"
 	"time"
 
-	"go.mongodb.org/mongo-driver/v2/event"
+	"github.com/jackc/pgx/v5"
 )
 
 const maxBody = 32 << 10 // bytes of each request and response body that are logged
@@ -143,35 +143,65 @@ func (o outbound) RoundTrip(r *http.Request) (*http.Response, error) {
 	return res, err
 }
 
-// Mongo times a person's database commands, without their filters or documents. It is nil (no monitoring) when logging is off.
-func Mongo(user string) *event.CommandMonitor {
+// Postgres times database calls, without their SQL arguments or rows. It is nil (no tracing) when logging is off.
+func Postgres() pgx.QueryTracer {
 	if sink == nil {
 		return nil
 	}
-	var collections sync.Map // request id -> collection name
-	done := func(e event.CommandFinishedEvent, failure error) {
-		col, _ := collections.LoadAndDelete(e.RequestID)
-		// The change stream polls with getMore about once a second; successful ones are only noise.
-		if e.CommandName == "getMore" && failure == nil {
-			return
-		}
-		f := map[string]any{"command": e.CommandName, "db": e.DatabaseName, "collection": col, "duration_ms": ms(e.Duration)}
-		if failure != nil {
-			f["error"] = failure.Error()
-		}
-		emit("mongo", user, f)
+	return tracer{}
+}
+
+type tracer struct{}
+
+type traceKey struct{}
+
+type traced struct {
+	start   time.Time
+	command string
+}
+
+func begin(ctx context.Context, command string) context.Context {
+	return context.WithValue(ctx, traceKey{}, traced{time.Now(), command})
+}
+
+func end(ctx context.Context, err error) {
+	t, ok := ctx.Value(traceKey{}).(traced)
+	if !ok {
+		return
 	}
-	return &event.CommandMonitor{
-		Started: func(_ context.Context, e *event.CommandStartedEvent) {
-			if name, ok := e.Command.Lookup(e.CommandName).StringValueOK(); ok {
-				collections.Store(e.RequestID, name)
-			}
-		},
-		Succeeded: func(_ context.Context, e *event.CommandSucceededEvent) { done(e.CommandFinishedEvent, nil) },
-		Failed: func(_ context.Context, e *event.CommandFailedEvent) {
-			done(e.CommandFinishedEvent, e.Failure)
-		},
+	f := map[string]any{"command": t.command, "duration_ms": ms(time.Since(t.start))}
+	if err != nil {
+		f["error"] = err.Error()
 	}
+	emit("postgres", userOf(ctx), f)
+}
+
+// head is the start of a statement, enough to tell queries apart. Values travel as arguments, never in the text.
+func head(sql string) string {
+	s := strings.Join(strings.Fields(sql), " ")
+	return s[:min(len(s), 160)]
+}
+
+func (tracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	return begin(ctx, head(d.SQL))
+}
+
+func (tracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryEndData) {
+	end(ctx, d.Err)
+}
+
+func (tracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceBatchStartData) context.Context {
+	command := "batch"
+	if q := d.Batch.QueuedQueries; len(q) > 0 {
+		command = fmt.Sprintf("batch of %d: %s", len(q), head(q[0].SQL))
+	}
+	return begin(ctx, command)
+}
+
+func (tracer) TraceBatchQuery(context.Context, *pgx.Conn, pgx.TraceBatchQueryData) {}
+
+func (tracer) TraceBatchEnd(ctx context.Context, _ *pgx.Conn, d pgx.TraceBatchEndData) {
+	end(ctx, d.Err)
 }
 
 // Job times one run of a background job; call the returned func with the run's error, or nil.

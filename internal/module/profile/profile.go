@@ -1,53 +1,44 @@
-// Package profile stores the single "about me" document: salary, SIP/commitment totals, buffer, holdings typed by hand, goals.
+// Package profile stores the single "about me" record: salary, SIP/commitment totals, buffer, holdings typed by hand, goals.
 package profile
 
 import (
 	"context"
 	"errors"
+	"ledger-backend/internal/db"
 	"net/http"
 	"strings"
 	"time"
-
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"ledger-backend/internal/httpx"
 	"ledger-backend/internal/ist"
 )
 
-const (
-	Collection = "profile"
-	docID      = "me"
-)
-
 // Amounts are rupees as typed by the user.
 type Holding struct {
-	Invested float64 `json:"invested" bson:"invested"`
-	Current  float64 `json:"current" bson:"current"`
+	Invested float64 `json:"invested" db:"invested"`
+	Current  float64 `json:"current" db:"current"`
 }
 
 // Prior is spend and income from before tracking began, for one month ("YYYY-MM").
 type Prior struct {
-	YM     string  `json:"ym" bson:"ym"`
-	Spent  float64 `json:"spent" bson:"spent"`
-	Income float64 `json:"income" bson:"income"`
+	YM     string  `json:"ym" db:"ym"`
+	Spent  float64 `json:"spent" db:"spent"`
+	Income float64 `json:"income" db:"income"`
 }
 
 type Profile struct {
-	ID           string    `json:"-" bson:"_id"`
-	Salary       float64   `json:"salary" bson:"salary"`
-	SalaryDay    int       `json:"salaryDay" bson:"salaryDay"`
-	SIP          float64   `json:"sip" bson:"sip"` // used only while no funds are tracked
-	FixedMonthly float64   `json:"fixedMonthly" bson:"fixedMonthly"`
-	BufferTarget float64   `json:"bufferTarget" bson:"bufferTarget"`
-	MF           Holding   `json:"mf" bson:"mf"` // used only while no funds are tracked
-	Stocks       Holding   `json:"stocks" bson:"stocks"`
-	Other        Holding   `json:"other" bson:"other"`
-	Goals        string    `json:"goals" bson:"goals"`
-	Prior        Prior     `json:"prior" bson:"prior"`
-	Memory       []string  `json:"memory" bson:"memory,omitempty"` // goals and preferences the AI noted from chats; changed only by Remember/Forget
-	UpdatedAt    time.Time `json:"updatedAt" bson:"updatedAt"`
+	Salary       float64   `json:"salary" db:"salary"`
+	SalaryDay    int       `json:"salaryDay" db:"salary_day"`
+	SIP          float64   `json:"sip" db:"sip"` // used only while no funds are tracked
+	FixedMonthly float64   `json:"fixedMonthly" db:"fixed_monthly"`
+	BufferTarget float64   `json:"bufferTarget" db:"buffer_target"`
+	MF           Holding   `json:"mf" db:"mf"` // used only while no funds are tracked
+	Stocks       Holding   `json:"stocks" db:"stocks"`
+	Other        Holding   `json:"other" db:"other"`
+	Goals        string    `json:"goals" db:"goals"`
+	Prior        Prior     `json:"prior" db:"prior"`
+	Memory       []string  `json:"memory" db:"memory"` // goals and preferences the AI noted from chats; changed only by Remember/Forget
+	UpdatedAt    time.Time `json:"updatedAt" db:"updated_at"`
 }
 
 func neg(v ...float64) bool {
@@ -71,18 +62,27 @@ func (p *Profile) Validate() string {
 	return ""
 }
 
-type Service struct{ col *mongo.Collection }
+type Service struct{ db *db.DB }
 
-func NewService(db *mongo.Database) *Service { return &Service{db.Collection(Collection)} }
+func NewService(d *db.DB) *Service { return &Service{d} }
+
+// Money is paise in Postgres and rupees here. A profile that was never saved has no update time, which reads as the zero time.
+const selectSQL = `SELECT salary_paise / 100.0 AS salary, salary_day, sip_paise / 100.0 AS sip, fixed_monthly_paise / 100.0 AS fixed_monthly,
+	buffer_target_paise / 100.0 AS buffer_target,
+	json_build_object('invested', mf_invested_paise / 100.0, 'current', mf_current_paise / 100.0) AS mf,
+	json_build_object('invested', stocks_invested_paise / 100.0, 'current', stocks_current_paise / 100.0) AS stocks,
+	json_build_object('invested', other_invested_paise / 100.0, 'current', other_current_paise / 100.0) AS other,
+	goals, json_build_object('ym', prior_month, 'spent', prior_spent_paise / 100.0, 'income', prior_income_paise / 100.0) AS prior,
+	memory, coalesce(updated_at, '0001-01-01 00:00:00+00') AS updated_at
+	FROM ledger.profiles WHERE user_id = $1`
 
 // Get returns the saved profile, or a blank one (salary day 1, zero UpdatedAt) when none exists yet.
 func (s *Service) Get(ctx context.Context) (*Profile, error) {
-	p := &Profile{SalaryDay: 1}
-	err := s.col.FindOne(ctx, bson.M{"_id": docID}).Decode(p)
-	if err == mongo.ErrNoDocuments {
+	p, err := db.Get[Profile](ctx, s.db, selectSQL, s.db.UserID)
+	if errors.Is(err, db.ErrNotFound) {
 		return &Profile{SalaryDay: 1}, nil
 	}
-	return p, err
+	return &p, err
 }
 
 // stampPrior decides which month the before-Catalyst figures belong to: the client never sets it. Unchanged amounts keep their old
@@ -96,46 +96,48 @@ func stampPrior(old, in Prior, now time.Time) Prior {
 	return in
 }
 
+// Put saves everything but memory, so a save from About Me cannot undo a fact the AI noted meanwhile.
 func (s *Service) Put(ctx context.Context, p Profile) error {
 	old, err := s.Get(ctx)
 	if err != nil {
 		return err
 	}
-	p.ID, p.UpdatedAt = docID, time.Now().UTC()
+	p.UpdatedAt = time.Now().UTC()
 	p.Prior = stampPrior(old.Prior, p.Prior, p.UpdatedAt)
-	// $set everything but memory, so a save from About Me cannot undo a fact the AI noted meanwhile.
-	raw, err := bson.Marshal(p)
-	if err != nil {
-		return err
-	}
-	var set bson.M
-	if err := bson.Unmarshal(raw, &set); err != nil {
-		return err
-	}
-	delete(set, "memory")
-	delete(set, "_id")
-	_, err = s.col.UpdateOne(ctx, bson.M{"_id": docID}, bson.M{"$set": set}, options.UpdateOne().SetUpsert(true))
+	_, err = s.db.Exec(ctx, `INSERT INTO ledger.profiles (user_id, salary_paise, salary_day, sip_paise, fixed_monthly_paise, buffer_target_paise,
+			mf_invested_paise, mf_current_paise, stocks_invested_paise, stocks_current_paise, other_invested_paise, other_current_paise,
+			goals, prior_month, prior_spent_paise, prior_income_paise, updated_at)
+		VALUES ($1, round($2::numeric * 100), $3, round($4::numeric * 100), round($5::numeric * 100), round($6::numeric * 100),
+			round($7::numeric * 100), round($8::numeric * 100), round($9::numeric * 100), round($10::numeric * 100), round($11::numeric * 100), round($12::numeric * 100),
+			$13, $14, round($15::numeric * 100), round($16::numeric * 100), $17)
+		ON CONFLICT (user_id) DO UPDATE SET (salary_paise, salary_day, sip_paise, fixed_monthly_paise, buffer_target_paise,
+				mf_invested_paise, mf_current_paise, stocks_invested_paise, stocks_current_paise, other_invested_paise, other_current_paise,
+				goals, prior_month, prior_spent_paise, prior_income_paise, updated_at)
+			= (EXCLUDED.salary_paise, EXCLUDED.salary_day, EXCLUDED.sip_paise, EXCLUDED.fixed_monthly_paise, EXCLUDED.buffer_target_paise,
+				EXCLUDED.mf_invested_paise, EXCLUDED.mf_current_paise, EXCLUDED.stocks_invested_paise, EXCLUDED.stocks_current_paise,
+				EXCLUDED.other_invested_paise, EXCLUDED.other_current_paise, EXCLUDED.goals, EXCLUDED.prior_month, EXCLUDED.prior_spent_paise,
+				EXCLUDED.prior_income_paise, EXCLUDED.updated_at)`,
+		s.db.UserID, p.Salary, p.SalaryDay, p.SIP, p.FixedMonthly, p.BufferTarget, p.MF.Invested, p.MF.Current, p.Stocks.Invested, p.Stocks.Current,
+		p.Other.Invested, p.Other.Current, p.Goals, p.Prior.YM, p.Prior.Spent, p.Prior.Income, p.UpdatedAt)
 	return err
 }
 
 const maxMemory, maxFactLen = 30, 200
 
-// Remember appends one fact once, keeping the newest maxMemory. It is a single atomic update, safe beside concurrent saves.
+// Remember appends one fact once, keeping the newest maxMemory. It is a single atomic statement, safe beside concurrent saves.
 func (s *Service) Remember(ctx context.Context, fact string) error {
 	fact = strings.TrimSpace(fact)
 	if fact == "" || len(fact) > maxFactLen {
 		return errors.New("fact must be 1-200 characters")
 	}
-	_, err := s.col.UpdateOne(ctx, bson.M{"_id": docID, "memory": bson.M{"$ne": fact}},
-		bson.M{"$push": bson.M{"memory": bson.M{"$each": bson.A{fact}, "$slice": -maxMemory}}}, options.UpdateOne().SetUpsert(true))
-	if mongo.IsDuplicateKeyError(err) { // the fact is already there: the upsert collided with the existing document
-		return nil
-	}
+	_, err := s.db.Exec(ctx, `INSERT INTO ledger.profiles AS p (user_id, memory) VALUES ($1, ARRAY[$2::text])
+		ON CONFLICT (user_id) DO UPDATE SET memory = (p.memory || $2::text)[greatest(1, cardinality(p.memory) + 2 - $3::int):]
+		WHERE NOT $2::text = ANY(p.memory)`, s.db.UserID, fact, maxMemory)
 	return err
 }
 
 func (s *Service) Forget(ctx context.Context, fact string) error {
-	_, err := s.col.UpdateOne(ctx, bson.M{"_id": docID}, bson.M{"$pull": bson.M{"memory": fact}})
+	_, err := s.db.Exec(ctx, `UPDATE ledger.profiles SET memory = array_remove(memory, $2) WHERE user_id = $1`, s.db.UserID, fact)
 	return err
 }
 

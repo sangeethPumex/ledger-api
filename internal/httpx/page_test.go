@@ -1,10 +1,6 @@
 package httpx
 
-import (
-	"testing"
-
-	"go.mongodb.org/mongo-driver/v2/bson"
-)
+import "testing"
 
 func TestPageQuery(t *testing.T) {
 	var p PageQuery
@@ -21,19 +17,17 @@ func TestPageQuery(t *testing.T) {
 		}
 	}
 
-	fields := map[string]string{"name": "name", "created": "_id"}
-	def := bson.D{{Key: "name", Value: 1}}
+	fields := map[string]string{"name": "lower(name)", "created": "id"}
 	q := PageQuery{}
-	if got, msg := q.SortBy(fields, def); msg != "" || len(got) != 1 {
-		t.Errorf("default sort %v %q", got, msg)
+	if got, msg := q.SortBy(fields, "def"); msg != "" || got != "def" {
+		t.Errorf("default sort %q %q", got, msg)
 	}
 	q.Sort.Field, q.Sort.Dir = "name", "desc"
-	got, _ := q.SortBy(fields, def)
-	if len(got) != 2 || got[0].Value != -1 || got[1].Key != "_id" { // _id breaks ties so pages never overlap
-		t.Errorf("sort %v", got)
+	if got, _ := q.SortBy(fields, "def"); got != "lower(name) DESC, id DESC" { // id breaks ties so pages never overlap
+		t.Errorf("sort %q", got)
 	}
-	q.Sort.Field = "password"
-	if _, msg := q.SortBy(fields, def); msg == "" {
+	q.Sort.Field = "password; DROP TABLE x"
+	if _, msg := q.SortBy(fields, "def"); msg == "" {
 		t.Error("sorted by a field that is not allowed")
 	}
 }

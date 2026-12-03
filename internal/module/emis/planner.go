@@ -2,10 +2,8 @@ package emis
 
 import (
 	"context"
+	"ledger-backend/internal/db"
 	"sort"
-
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 const maxPlanMonths = 600
@@ -123,12 +121,8 @@ func Plan(debts []Debt, extra float64) PlanResult {
 
 // Plan loads the active obligations (without their payment history and statements, which can be long) and compares strategies.
 func (s *Service) Plan(ctx context.Context, extra float64) (PlanResult, error) {
-	cur, err := s.col.Find(ctx, bson.D{}, options.Find().SetProjection(bson.M{"payments": 0, "ledger": 0, "rates": 0}).SetSort(bson.D{{Key: "name", Value: 1}}))
+	all, err := db.All[Emi](ctx, s.db, `SELECT `+baseCols+` FROM ledger.emis e WHERE e.user_id = $1 ORDER BY e.name`, s.db.UserID)
 	if err != nil {
-		return PlanResult{}, err
-	}
-	var all []Emi
-	if err := cur.All(ctx, &all); err != nil {
 		return PlanResult{}, err
 	}
 	debts := []Debt{}

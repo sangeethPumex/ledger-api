@@ -2,32 +2,18 @@ package vendors
 
 import (
 	"context"
-	"os"
-	"strings"
+
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"ledger-backend/internal/db/dbtest"
 )
 
-// Needs a MongoDB replica set (multi-document transactions), e.g. MONGODB_TEST_URI=mongodb://localhost:27017/?replicaSet=rs0. Skipped otherwise.
 func TestMerge(t *testing.T) {
-	uri := os.Getenv("MONGODB_TEST_URI")
-	if uri == "" {
-		t.Skip("MONGODB_TEST_URI not set")
-	}
+	d := dbtest.New(t)
 	ctx := context.Background()
-	client, err := mongo.Connect(options.Client().ApplyURI(uri))
-	if err != nil {
-		t.Fatal(err)
-	}
-	db := client.Database("catalyst_vendors_test")
-	defer db.Drop(ctx)
-	s, err := NewService(ctx, db)
-	if err != nil {
-		t.Fatal(err)
-	}
+	s := NewService(d)
 	var resynced bool
 	s.OnChange = func(context.Context) { resynced = true }
 
@@ -39,16 +25,18 @@ func TestMerge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = db.Collection("transactions").InsertMany(ctx, []bson.M{{"vendor_id": from.ID}, {"vendor_id": from.ID}, {"vendor_id": into.ID}})
+	for _, v := range []bson.ObjectID{from.ID, from.ID, into.ID} {
+		if _, err := d.Exec(ctx, `INSERT INTO ledger.transactions (user_id, id, raw_id, type, amount_paise, occurred_at, received_at, vendor_id)
+			VALUES ($1, $2, $3, 'expense', 100, now(), now(), $4)`, d.UserID, bson.NewObjectID(), bson.NewObjectID(), v); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	if err := s.Merge(ctx, from.ID, from.ID); err != ErrInvalid {
 		t.Errorf("merging into itself = %v", err)
 	}
 	resynced = false
 	err = s.Merge(ctx, from.ID, into.ID)
-	if err != nil && strings.Contains(err.Error(), "replica set") {
-		t.Skip("MongoDB is not a replica set; transactions unavailable")
-	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +52,8 @@ func TestMerge(t *testing.T) {
 			t.Errorf("alias %q missing from %v", a, vs[0].Aliases)
 		}
 	}
-	if n, _ := db.Collection("transactions").CountDocuments(ctx, bson.M{"vendor_id": into.ID}); n != 3 {
+	var n int
+	if err := d.QueryRow(ctx, `SELECT count(*) FROM ledger.transactions WHERE user_id = $1 AND vendor_id = $2`, d.UserID, into.ID).Scan(&n); err != nil || n != 3 {
 		t.Errorf("%d transactions on the target, want 3", n)
 	}
 	// A failed merge leaves everything as it was: the target does not exist.

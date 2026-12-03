@@ -12,18 +12,18 @@ import (
 
 // Nudge is one thing the app says first. The id is a hash of what it is about, so the same nudge is never stored or sent twice.
 type Nudge struct {
-	ID           string     `json:"id" bson:"_id"`
-	Kind         string     `json:"kind" bson:"kind"`
-	Title        string     `json:"title" bson:"title"`
-	Body         string     `json:"body" bson:"body"`
-	Tone         string     `json:"tone" bson:"tone"` // good | warn | bad | info
-	ActionLabel  string     `json:"actionLabel,omitempty" bson:"action_label,omitempty"`
-	ActionHref   string     `json:"actionHref,omitempty" bson:"action_href,omitempty"`
-	Ref          string     `json:"ref,omitempty" bson:"ref,omitempty"` // the want a reflection is about
-	StakePaise   int64      `json:"stakePaise" bson:"stake_paise"`
-	State        string     `json:"state" bson:"state"` // new | dismissed | acted
-	SnoozedUntil *time.Time `json:"snoozedUntil,omitempty" bson:"snoozed_until,omitempty"`
-	CreatedAt    time.Time  `json:"createdAt" bson:"created_at"`
+	ID           string     `json:"id" db:"id"`
+	Kind         string     `json:"kind" db:"kind"`
+	Title        string     `json:"title" db:"title"`
+	Body         string     `json:"body" db:"body"`
+	Tone         string     `json:"tone" db:"tone"` // good | warn | bad | info
+	ActionLabel  string     `json:"actionLabel,omitempty" db:"action_label"`
+	ActionHref   string     `json:"actionHref,omitempty" db:"action_href"`
+	Ref          string     `json:"ref,omitempty" db:"ref"` // the want a reflection is about
+	StakePaise   int64      `json:"stakePaise" db:"stake_paise"`
+	State        string     `json:"state" db:"state"` // new | dismissed | acted
+	SnoozedUntil *time.Time `json:"snoozedUntil,omitempty" db:"snoozed_until"`
+	CreatedAt    time.Time  `json:"createdAt" db:"created_at"`
 }
 
 // Kinds users can see, mute and be pushed. urgent ones also go to the phone.

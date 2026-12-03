@@ -8,17 +8,15 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"ledger-backend/internal/db"
 	"log"
 	"os"
 	"time"
 
 	"github.com/joho/godotenv"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"ledger-backend/internal/module/cards"
-	"ledger-backend/internal/module/raw_transactions"
 	"ledger-backend/internal/module/transactions"
 	"ledger-backend/internal/module/vendors"
 )
@@ -101,17 +99,14 @@ func main() {
 	fmt.Printf("statement reconciles: %d rows, total due %.2f\n", len(st.Rows), float64(st.RawTotals.TotalDue)/100)
 
 	_ = godotenv.Load(".env")
-	client, err := mongo.Connect(options.Client().ApplyURI(os.Getenv(envOr("IMPORT_USER", "ME") + "_MONGODB_URI")))
-	check(err)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	db := client.Database(os.Getenv(envOr("IMPORT_USER", "ME") + "_MONGODB_DB"))
-	txCol, rawCol := db.Collection(transactions.Collection), db.Collection(raw_transactions.Collection)
-
-	cSvc, err := cards.NewService(ctx, db)
+	pool, err := db.Open(ctx, os.Getenv("DATABASE_URL"))
 	check(err)
-	vSvc, err := vendors.NewService(ctx, db)
+	pg, err := db.ForName(ctx, pool, envOr("IMPORT_USER", "ME"))
 	check(err)
+	cSvc := cards.NewService(pg)
+	vSvc := vendors.NewService(pg)
 	card, err := cSvc.Match(ctx, st.Bank, st.CardLast4)
 	check(err)
 	if card == nil {
@@ -123,11 +118,10 @@ func main() {
 
 	first, _ := time.ParseInLocation("2006-01-02", st.Rows[0].Date, ist)
 	last, _ := time.ParseInLocation("2006-01-02", st.Rows[len(st.Rows)-1].Date, ist)
-	cur, err := txCol.Find(ctx, bson.M{"occurred_at": bson.M{"$gte": first.AddDate(0, 0, -3).UTC(), "$lt": last.AddDate(0, 0, 4).UTC()},
-		"$or": bson.A{bson.M{"card_id": card.ID}, bson.M{"paid_card_id": card.ID}, bson.M{"account_last4": st.CardLast4}}})
+	existing, err := db.All[transactions.Transaction](ctx, pg, `SELECT `+transactions.Columns+` FROM ledger.transactions t
+		WHERE user_id = $1 AND occurred_at >= $2 AND occurred_at < $3 AND (card_id = $4 OR paid_card_id = $4 OR account_last4 = $5) ORDER BY occurred_at, id`,
+		pg.UserID, first.AddDate(0, 0, -3), last.AddDate(0, 0, 4), card.ID, st.CardLast4)
 	check(err)
-	var existing []transactions.Transaction
-	check(cur.All(ctx, &existing))
 	used := make([]bool, len(existing))
 	fmt.Printf("%d transactions already recorded for this card in the window\n", len(existing))
 
@@ -161,7 +155,9 @@ func main() {
 			continue
 		}
 		msg := fmt.Sprintf("CARD STATEMENT %s %s %s %s %d %s", st.CardLast4, st.StatementDate, r.Date, r.Vendor, r.Paise, r.Kind)
-		if n, _ := rawCol.CountDocuments(ctx, bson.M{"message": msg}); n > 0 {
+		done, err := transactions.Imported(ctx, pg, msg)
+		check(err)
+		if done {
 			fmt.Println("skip (already imported)   ", label)
 			continue
 		}
@@ -192,10 +188,7 @@ func main() {
 		if !*apply {
 			continue
 		}
-		_, err = rawCol.InsertOne(ctx, bson.M{"_id": t.RawID, "message": msg, "received_at": t.ReceivedAt, "status": raw_transactions.StatusParsed})
-		check(err)
-		_, err = txCol.InsertOne(ctx, t)
-		check(err)
+		check(transactions.Import(ctx, pg, msg, &t))
 	}
 	fmt.Printf("%d to add (apply=%v)\n", added, *apply)
 }

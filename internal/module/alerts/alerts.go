@@ -3,6 +3,8 @@ package alerts
 import (
 	"context"
 	"fmt"
+	"github.com/jackc/pgx/v5"
+	"ledger-backend/internal/db"
 	"log"
 	"regexp"
 	"strings"
@@ -10,8 +12,6 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"golang.org/x/sync/errgroup"
 
 	"ledger-backend/internal/cwlog"
@@ -20,23 +20,23 @@ import (
 )
 
 const (
-	Collection = "alerts"
-	maxAlerts  = 100 // each distinct fund is a network call per refresh, so keep the fan-out bounded
-	navTTL     = 30 * time.Minute
+	maxAlerts = 100 // each distinct fund is a network call per refresh, so keep the fan-out bounded
+	navTTL    = 30 * time.Minute
+	columns   = `id, kind, ref, name, op, price::float8 AS price, created_at, triggered_at, triggered_price::float8 AS triggered_price`
 )
 
 // Alert is one level to watch. Price is rupees: the share price, or the NAV.
 type Alert struct {
-	ID    bson.ObjectID `json:"id" bson:"_id"`
-	Kind  string        `json:"kind" bson:"kind"` // stock | fund
-	Ref   string        `json:"ref" bson:"ref"`   // Yahoo symbol (RELIANCE.NS) or mfapi scheme code
-	Name  string        `json:"name" bson:"name"`
-	Op    string        `json:"op" bson:"op"` // above | below
-	Price float64       `json:"price" bson:"price"`
+	ID    bson.ObjectID `json:"id" db:"id"`
+	Kind  string        `json:"kind" db:"kind"` // stock | fund
+	Ref   string        `json:"ref" db:"ref"`   // Yahoo symbol (RELIANCE.NS) or mfapi scheme code
+	Name  string        `json:"name" db:"name"`
+	Op    string        `json:"op" db:"op"` // above | below
+	Price float64       `json:"price" db:"price"`
 
-	CreatedAt      time.Time  `json:"createdAt" bson:"createdAt"`
-	TriggeredAt    *time.Time `json:"triggeredAt,omitempty" bson:"triggeredAt,omitempty"`
-	TriggeredPrice *float64   `json:"triggeredPrice,omitempty" bson:"triggeredPrice,omitempty"`
+	CreatedAt      time.Time  `json:"createdAt" db:"created_at"`
+	TriggeredAt    *time.Time `json:"triggeredAt,omitempty" db:"triggered_at"`
+	TriggeredPrice *float64   `json:"triggeredPrice,omitempty" db:"triggered_price"`
 }
 
 type Input struct {
@@ -74,7 +74,7 @@ func (a *Alert) Hit(price float64) bool {
 }
 
 type Service struct {
-	col    *mongo.Collection
+	db     *db.DB
 	stocks *stocks.Service
 	funds  *funds.Service
 
@@ -87,18 +87,16 @@ type nav struct {
 	at    time.Time
 }
 
-func NewService(ctx context.Context, db *mongo.Database, st *stocks.Service, f *funds.Service) (*Service, error) {
-	col := db.Collection(Collection)
-	// refresh only ever reads the alerts still waiting, so index that
-	_, err := col.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{Key: "triggeredAt", Value: 1}}})
-	return &Service{col: col, stocks: st, funds: f, navs: map[string]nav{}}, err
+func NewService(d *db.DB, st *stocks.Service, f *funds.Service) *Service {
+	return &Service{db: d, stocks: st, funds: f, navs: map[string]nav{}}
 }
 
 var errUnknown = fmt.Errorf("no such stock or fund")
 
 // Create checks the symbol or scheme exists and stores the alert; the second result is the price now.
 func (s *Service) Create(ctx context.Context, in Input, now time.Time) (*Alert, float64, error) {
-	if n, err := s.col.CountDocuments(ctx, bson.D{}); err != nil {
+	var n int
+	if err := s.db.QueryRow(ctx, `SELECT count(*) FROM ledger.alerts WHERE user_id = $1`, s.db.UserID).Scan(&n); err != nil {
 		return nil, 0, err
 	} else if n >= maxAlerts {
 		return nil, 0, fmt.Errorf("limit of %d alerts reached; delete some first", maxAlerts)
@@ -123,16 +121,13 @@ func (s *Service) Create(ctx context.Context, in Input, now time.Time) (*Alert, 
 		a.Name, price = l.Name, l.Nav
 		s.putNav(in.Ref, price, now)
 	}
-	_, err := s.col.InsertOne(ctx, a)
+	_, err := s.db.Exec(ctx, `INSERT INTO ledger.alerts (user_id, id, kind, ref, name, op, price, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		s.db.UserID, a.ID, a.Kind, a.Ref, a.Name, a.Op, a.Price, a.CreatedAt)
 	return a, price, err
 }
 
 func (s *Service) Delete(ctx context.Context, id bson.ObjectID) error {
-	r, err := s.col.DeleteOne(ctx, bson.M{"_id": id})
-	if err == nil && r.DeletedCount == 0 {
-		return mongo.ErrNoDocuments
-	}
-	return err
+	return s.db.One(ctx, `DELETE FROM ledger.alerts WHERE user_id = $1 AND id = $2`, s.db.UserID, id)
 }
 
 func (s *Service) putNav(code string, price float64, now time.Time) {
@@ -200,23 +195,22 @@ func (s *Service) prices(ctx context.Context, as []Alert, now time.Time) map[str
 // Refresh prices every alert still waiting and fires those that crossed their level, once: the update only matches a
 // still-waiting alert, so two overlapping refreshes cannot both fire it. It returns the prices it saw.
 func (s *Service) Refresh(ctx context.Context, now time.Time) (map[string]float64, error) {
-	cur, err := s.col.Find(ctx, bson.M{"triggeredAt": nil})
-	if err != nil {
-		return nil, err
-	}
-	var waiting []Alert
-	if err := cur.All(ctx, &waiting); err != nil || len(waiting) == 0 {
+	waiting, err := db.All[Alert](ctx, s.db, `SELECT `+columns+` FROM ledger.alerts WHERE user_id = $1 AND triggered_at IS NULL`, s.db.UserID)
+	if err != nil || len(waiting) == 0 {
 		return map[string]float64{}, err
 	}
 	prices := s.prices(ctx, waiting, now)
+	b := &pgx.Batch{}
 	for _, a := range waiting {
 		if p, ok := prices[a.Ref]; ok && a.Hit(p) {
-			if _, err := s.col.UpdateOne(ctx, bson.M{"_id": a.ID, "triggeredAt": nil}, bson.M{"$set": bson.M{"triggeredAt": now.UTC(), "triggeredPrice": p}}); err != nil {
-				return prices, err
-			}
+			b.Queue(`UPDATE ledger.alerts SET triggered_at = $3, triggered_price = $4 WHERE user_id = $1 AND id = $2 AND triggered_at IS NULL`,
+				s.db.UserID, a.ID, now, p)
 		}
 	}
-	return prices, nil
+	if b.Len() == 0 {
+		return prices, nil
+	}
+	return prices, s.db.SendBatch(ctx, b).Close()
 }
 
 // View is an alert with the price it is being compared with now (nil when it could not be priced, or once it has fired).
@@ -231,12 +225,8 @@ func (s *Service) List(ctx context.Context, now time.Time) ([]View, error) {
 	if err != nil {
 		return nil, err
 	}
-	cur, err := s.col.Find(ctx, bson.D{}, options.Find().SetSort(bson.D{{Key: "triggeredAt", Value: -1}, {Key: "createdAt", Value: -1}}))
+	as, err := db.All[Alert](ctx, s.db, `SELECT `+columns+` FROM ledger.alerts a WHERE user_id = $1 ORDER BY a.triggered_at DESC NULLS LAST, a.created_at DESC`, s.db.UserID)
 	if err != nil {
-		return nil, err
-	}
-	var as []Alert
-	if err := cur.All(ctx, &as); err != nil {
 		return nil, err
 	}
 	out := make([]View, len(as))

@@ -8,8 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"go.mongodb.org/mongo-driver/v2/mongo"
-
+	"ledger-backend/internal/db"
 	"ledger-backend/internal/httpx"
 )
 
@@ -21,7 +20,7 @@ func NewController(svc *Service) *Controller { return &Controller{svc} }
 
 // notFound maps a missing document to 404 and anything else to 500.
 func notFound(w http.ResponseWriter, err error, what string) {
-	if err == mongo.ErrNoDocuments {
+	if err == db.ErrNotFound {
 		httpx.Err(w, 404, what+" not found")
 		return
 	}

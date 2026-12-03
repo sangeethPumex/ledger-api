@@ -133,26 +133,15 @@ func (s *Service) Schedule(ctx context.Context, id bson.ObjectID, now time.Time)
 }
 
 // OwedOn is the principal still owed on a date (yyyy-mm-dd) across loans that have a statement; ok is false when none covers the date.
+// Each loan stands at the closing figure of its last period ended by then, or at what it was before its first period.
 func (s *Service) OwedOn(ctx context.Context, date string) (owed float64, ok bool, err error) {
-	cur, err := s.col.Find(ctx, bson.M{"ledger.0": bson.M{"$exists": true}})
-	if err != nil {
-		return 0, false, err
-	}
-	var all []Emi
-	if err := cur.All(ctx, &all); err != nil {
-		return 0, false, err
-	}
-	for _, e := range all {
-		if date < e.Ledger[0].From {
-			continue
-		}
-		bal := e.Ledger[0].Closing + e.Ledger[0].Principal // what the loan stood at before the first row
-		for _, p := range e.Ledger {
-			if p.To <= date {
-				bal = p.Closing
-			}
-		}
-		owed, ok = owed+bal, true
-	}
-	return r2(owed), ok, nil
+	var paise int64
+	var loans int
+	err = s.db.QueryRow(ctx, `
+		SELECT coalesce(sum(coalesce(last.closing_paise, first.closing_paise + first.principal_paise)), 0)::bigint, count(*)
+		FROM (SELECT DISTINCT ON (emi_id) emi_id, from_day, closing_paise, principal_paise FROM ledger.emi_periods WHERE user_id = $1 ORDER BY emi_id, position) first
+		LEFT JOIN LATERAL (SELECT closing_paise FROM ledger.emi_periods WHERE user_id = $1 AND emi_id = first.emi_id AND to_day <= $2::date
+			ORDER BY position DESC LIMIT 1) last ON true
+		WHERE first.from_day <= $2::date`, s.db.UserID, date).Scan(&paise, &loans)
+	return float64(paise) / 100, loans > 0, err
 }

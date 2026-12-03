@@ -4,17 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"regexp"
+	"ledger-backend/internal/db"
 	"sort"
 	"time"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
 	"golang.org/x/sync/errgroup"
 
 	"ledger-backend/internal/ist"
 	"ledger-backend/internal/nim"
-	"ledger-backend/internal/spend"
 )
 
 func tool(name, desc string, props map[string]any, required ...string) nim.Tool {
@@ -148,13 +145,13 @@ func abs(f float64) float64 {
 }
 
 type vendorTxn struct {
-	Date   string  `bson:"date" json:"date"`
-	Vendor string  `bson:"vendor" json:"vendor"`
-	Rupees float64 `bson:"rupees" json:"rupees"`
+	Date   string  `db:"date" json:"date"`
+	Vendor string  `db:"vendor" json:"vendor"`
+	Rupees float64 `db:"rupees" json:"rupees"`
 }
 
 // toolTransactions totals spending whose counterparty matches vendor. The total counts the user's own part (money a friend owes back is excluded),
-// like the dashboard; one pipeline returns the total and the latest rows.
+// like the dashboard; one query returns the total and the latest rows.
 func (s *Service) toolTransactions(ctx context.Context, vendor, from, to string, limit int, now time.Time) (any, error) {
 	if vendor == "" || len(vendor) > 100 {
 		return nil, errors.New("vendor required")
@@ -171,44 +168,31 @@ func (s *Service) toolTransactions(ctx context.Context, vendor, from, to string,
 	if limit < 1 || limit > 20 {
 		limit = 10
 	}
-	pipe := mongo.Pipeline{{{Key: "$match", Value: spend.Match(f, t.AddDate(0, 0, 1))}}}
-	pipe = append(pipe, spend.Net()...)
-	pipe = append(pipe, mongo.Pipeline{
-		{{Key: "$lookup", Value: bson.M{"from": "vendors", "localField": "vendor_id", "foreignField": "_id", "as": "ven"}}},
-		{{Key: "$addFields", Value: bson.M{"_label": labelExpr()}}},
-		{{Key: "$match", Value: bson.M{"_label": bson.M{"$regex": regexp.QuoteMeta(vendor), "$options": "i"}}}},
-		{{Key: "$facet", Value: bson.M{
-			"rows": bson.A{
-				bson.M{"$sort": bson.M{"occurred_at": -1}},
-				bson.M{"$limit": limit},
-				bson.M{"$project": bson.M{"_id": 0, "vendor": "$_label", "rupees": bson.M{"$divide": bson.A{"$amount_paise", 100}},
-					"date": bson.M{"$dateToString": bson.M{"format": "%Y-%m-%d", "date": "$occurred_at", "timezone": "Asia/Kolkata"}}}},
-			},
-			"total": bson.A{bson.M{"$group": bson.M{"_id": nil, "paise": bson.M{"$sum": "$amount_paise"}, "count": bson.M{"$sum": 1}}}},
-		}}},
-	}...)
-	cur, err := s.txs.Aggregate(ctx, pipe)
+	type hit struct {
+		vendorTxn
+		Count int   `db:"count"`
+		Total int64 `db:"total"`
+	}
+	// The window functions count and total every match before the limit keeps the latest.
+	hits, err := db.All[hit](ctx, s.db, `WITH named AS (
+			SELECT s.id, s.occurred_at, s.paise, coalesce(v.name, nullif(s.raw_vendor, ''), nullif(s.upi_id, ''), 'Unknown') AS vendor
+			FROM ledger.spend s LEFT JOIN ledger.vendors v ON v.user_id = s.user_id AND v.id = s.vendor_id
+			WHERE s.user_id = $1 AND s.occurred_at >= $2 AND s.occurred_at < $3
+		)
+		SELECT to_char(occurred_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') AS date, vendor, paise / 100.0 AS rupees,
+			count(*) OVER () AS count, (sum(paise) OVER ())::bigint AS total
+		FROM named WHERE vendor ILIKE $4 ORDER BY occurred_at DESC, id LIMIT $5`,
+		s.db.UserID, f.UTC(), t.AddDate(0, 0, 1).UTC(), db.Like(vendor), limit)
 	if err != nil {
 		return nil, err
 	}
-	var out []struct {
-		Rows  []vendorTxn `bson:"rows"`
-		Total []struct {
-			Paise int64 `bson:"paise"`
-			Count int   `bson:"count"`
-		} `bson:"total"`
+	latest := make([]vendorTxn, len(hits))
+	for i, h := range hits {
+		latest[i] = h.vendorTxn
 	}
-	if err := cur.All(ctx, &out); err != nil {
-		return nil, err
-	}
-	res := map[string]any{"vendor": vendor, "from": f.Format("2006-01-02"), "to": t.Format("2006-01-02"), "totalRupees": 0.0, "count": 0, "latest": []vendorTxn{}}
-	if len(out) > 0 {
-		if len(out[0].Total) > 0 {
-			res["totalRupees"], res["count"] = rupees(out[0].Total[0].Paise), out[0].Total[0].Count
-		}
-		if out[0].Rows != nil {
-			res["latest"] = out[0].Rows
-		}
+	res := map[string]any{"vendor": vendor, "from": f.Format("2006-01-02"), "to": t.Format("2006-01-02"), "totalRupees": 0.0, "count": 0, "latest": latest}
+	if len(hits) > 0 {
+		res["totalRupees"], res["count"] = rupees(hits[0].Total), hits[0].Count
 	}
 	return res, nil
 }

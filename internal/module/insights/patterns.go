@@ -3,21 +3,18 @@ package insights
 import (
 	"context"
 	"fmt"
+	"github.com/jackc/pgx/v5"
 	"strings"
 	"time"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-
 	"ledger-backend/internal/ist"
-	"ledger-backend/internal/spend"
 )
 
 const patternWeeks = 26
 
 type Bucket struct {
-	Paise int64 `bson:"paise" json:"paise"`
-	Count int   `bson:"count" json:"count"`
+	Paise int64 `json:"paise"`
+	Count int   `json:"count"`
 }
 
 // Patterns is when the user spends: per weekday (Sunday first), per hour of the day (IST), and plain-language notes about both.
@@ -27,48 +24,32 @@ type Patterns struct {
 	Notes    []string   `json:"notes"`
 }
 
-type bucketDoc struct {
-	ID     int `bson:"_id"`
-	Bucket `bson:",inline"`
-}
-
-// patterns buckets the last 26 weeks of spending by IST weekday and hour in one $facet, so the collection is scanned once.
+// patterns buckets the last 26 weeks of spending by IST weekday and hour in one scan (grouping sets).
 func (s *Service) patterns(ctx context.Context, now time.Time) (*Patterns, error) {
 	end := ist.Midnight(now).AddDate(0, 0, 1)
 	start := end.AddDate(0, 0, -patternWeeks*7)
-	by := func(op string, field any) bson.A {
-		return bson.A{bson.M{"$group": bson.M{
-			"_id":   bson.M{op: bson.M{"date": field, "timezone": "Asia/Kolkata"}},
-			"paise": bson.M{"$sum": "$amount_paise"}, "count": bson.M{"$sum": 1},
-		}}}
-	}
 	// Hours use when the message arrived: SMS dates carry no time, so occurred_at is midnight.
-	pipe := append(mongo.Pipeline{{{Key: "$match", Value: spend.Match(start, end)}}}, spend.Net()...)
-	pipe = append(pipe, bson.D{{Key: "$facet", Value: bson.M{"dow": by("$dayOfWeek", "$occurred_at"), "hour": by("$hour", bson.M{"$ifNull": bson.A{"$received_at", "$occurred_at"}})}}})
-	cur, err := s.txs.Aggregate(ctx, pipe)
+	rows, err := s.db.Query(ctx, `SELECT dow, hour, sum(paise)::bigint, count(*) FROM (
+			SELECT extract(dow FROM occurred_at AT TIME ZONE 'Asia/Kolkata')::int AS dow, -- 0 is Sunday
+				extract(hour FROM received_at AT TIME ZONE 'Asia/Kolkata')::int AS hour, paise
+			FROM ledger.spend WHERE user_id = $1 AND occurred_at >= $2 AND occurred_at < $3
+		) x GROUP BY GROUPING SETS ((dow), (hour))`, s.db.UserID, start.UTC(), end.UTC())
 	if err != nil {
 		return nil, err
 	}
-	var res []struct {
-		Dow  []bucketDoc `bson:"dow"`
-		Hour []bucketDoc `bson:"hour"`
-	}
-	if err := cur.All(ctx, &res); err != nil {
-		return nil, err
-	}
 	p := &Patterns{Notes: []string{}}
-	if len(res) == 0 {
-		return p, nil
-	}
-	for _, d := range res[0].Dow {
-		if d.ID >= 1 && d.ID <= 7 { // Mongo: 1 = Sunday
-			p.Weekdays[d.ID-1] = d.Bucket
+	var dow, hour *int
+	var b Bucket
+	if _, err := pgx.ForEachRow(rows, []any{&dow, &hour, &b.Paise, &b.Count}, func() error {
+		if dow != nil {
+			p.Weekdays[*dow] = b
+		} else if hour != nil {
+			p.Hours[*hour] = b
 		}
-	}
-	for _, h := range res[0].Hour {
-		if h.ID >= 0 && h.ID < 24 {
-			p.Hours[h.ID] = h.Bucket
-		}
+		dow, hour = nil, nil
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	var occ [7]int // how many of each weekday fall in the window, so averages are per day, not per transaction
 	for d := start; d.Before(end); d = d.AddDate(0, 0, 1) {

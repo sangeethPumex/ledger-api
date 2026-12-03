@@ -21,28 +21,28 @@ const (
 // Card is a credit card or a pay-later line (Amazon Pay Later, Simpl...). Bank and Last4 are optional; without Last4 no SMS is linked to it.
 // Money is paise, like transactions. BillingDay is the statement date and DueDay the last day to pay, both 1-31 or 0 when unknown.
 type Card struct {
-	ID    bson.ObjectID `bson:"_id" json:"id"`
-	Name  string        `bson:"name" json:"name"`
-	Kind  string        `bson:"kind,omitempty" json:"kind"`
-	Bank  string        `bson:"bank,omitempty" json:"bank,omitempty"`
-	Last4 string        `bson:"last4,omitempty" json:"last4,omitempty"`
+	ID    bson.ObjectID `json:"id" db:"id"`
+	Name  string        `json:"name" db:"name"`
+	Kind  string        `json:"kind" db:"kind"`
+	Bank  string        `json:"bank,omitempty" db:"bank"`
+	Last4 string        `json:"last4,omitempty" db:"last4"`
 	// Network is the card scheme shown on the card face: visa, mastercard, rupay, amex, diners or empty when unknown.
-	Network    string `bson:"network,omitempty" json:"network,omitempty"`
-	LimitPaise int64  `bson:"limit_paise,omitempty" json:"limit_paise,omitempty"`
-	BillingDay int    `bson:"billing_day,omitempty" json:"billing_day,omitempty"`
-	DueDay     int    `bson:"due_day,omitempty" json:"due_day,omitempty"`
+	Network    string `json:"network,omitempty" db:"network"`
+	LimitPaise int64  `json:"limit_paise,omitempty" db:"limit_paise"`
+	BillingDay int    `json:"billing_day,omitempty" db:"billing_day"`
+	DueDay     int    `json:"due_day,omitempty" db:"due_day"`
 	// Apr is the yearly interest rate in percent charged on an unpaid bill. Zero means DefaultApr.
-	Apr float64 `bson:"apr,omitempty" json:"apr,omitempty"`
+	Apr float64 `json:"apr,omitempty" db:"apr"`
 	// OutstandingPaise is what the lender's app says is owed. When set it replaces the figure worked out from transactions,
 	// which is the only way to track a line whose SMS carry no card number.
-	OutstandingPaise *int64 `bson:"outstanding_paise,omitempty" json:"outstanding_paise,omitempty"`
+	OutstandingPaise *int64 `json:"outstanding_paise,omitempty" db:"outstanding_paise"`
 	// OutstandingAt is when that figure was entered. Spends and bill payments dated after it are added to it; without it (entered
 	// before this field existed) the figure stays fixed until it is entered again.
-	OutstandingAt *time.Time `bson:"outstanding_at,omitempty" json:"outstanding_at,omitempty"`
+	OutstandingAt *time.Time `json:"outstanding_at,omitempty" db:"outstanding_at"`
 	// SharedWith names the card that owns the limit this one draws from (two cards from one bank often share a limit).
 	// A card that shares has no limit of its own, and the owner cannot itself share: no chains.
-	SharedWith *bson.ObjectID `bson:"shared_with,omitempty" json:"shared_with,omitempty"`
-	CreatedAt  time.Time      `bson:"created_at" json:"created_at"`
+	SharedWith *bson.ObjectID `json:"shared_with,omitempty" db:"shared_with"`
+	CreatedAt  time.Time      `json:"created_at" db:"created_at"`
 }
 
 const maxPaise = 10_000_000_000 // 10 crore rupees, same sanity cap as transactions

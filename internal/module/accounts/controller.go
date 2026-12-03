@@ -7,8 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"go.mongodb.org/mongo-driver/v2/mongo"
-
+	"ledger-backend/internal/db"
 	"ledger-backend/internal/httpx"
 )
 
@@ -29,7 +28,7 @@ func (c *Controller) Create(w http.ResponseWriter, r *http.Request) {
 	}
 	a, err := c.svc.Create(r.Context(), req)
 	switch {
-	case mongo.IsDuplicateKeyError(err):
+	case db.IsDuplicate(err):
 		httpx.Err(w, 409, "account exists")
 	case err != nil:
 		httpx.Err(w, 500, "could not create account")
@@ -62,9 +61,9 @@ func (c *Controller) Update(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case err == nil:
 		w.WriteHeader(204)
-	case err == mongo.ErrNoDocuments:
+	case err == db.ErrNotFound:
 		httpx.Err(w, 404, "account not found")
-	case mongo.IsDuplicateKeyError(err):
+	case db.IsDuplicate(err):
 		httpx.Err(w, 409, "another account already has this bank and last4")
 	default:
 		httpx.Err(w, 500, "could not update account")
@@ -87,7 +86,7 @@ func (c *Controller) Detail(w http.ResponseWriter, r *http.Request) {
 	}
 	d, err := c.svc.Detail(r.Context(), id, time.Now())
 	switch {
-	case err == mongo.ErrNoDocuments:
+	case err == db.ErrNotFound:
 		httpx.Err(w, 404, "account not found")
 	case err != nil:
 		log.Printf("account detail: %v", err)

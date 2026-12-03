@@ -3,7 +3,9 @@ package dashboard
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"ledger-backend/internal/db"
 	"log"
 	"math"
 	"net/http"
@@ -12,8 +14,6 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"ledger-backend/internal/httpx"
 	"ledger-backend/internal/ist"
@@ -29,52 +29,52 @@ const (
 )
 
 type Metric struct {
-	Label  string   `json:"label" bson:"label"`
-	Rupees *float64 `json:"rupees,omitempty" bson:"rupees,omitempty"`
-	Text   string   `json:"text,omitempty" bson:"text,omitempty"`
-	Source string   `json:"source" bson:"source"`
-	Note   string   `json:"note,omitempty" bson:"note,omitempty"`
+	Label  string   `json:"label"`
+	Rupees *float64 `json:"rupees,omitempty"`
+	Text   string   `json:"text,omitempty"`
+	Source string   `json:"source"`
+	Note   string   `json:"note,omitempty"`
 }
 
 type Link struct {
-	Label string `json:"label" bson:"label"`
-	Href  string `json:"href" bson:"href"`
+	Label string `json:"label"`
+	Href  string `json:"href"`
 }
 
 // Chart is one small picture of the numbers behind an answer: bars to compare things, a line for change over time.
 type Chart struct {
-	Kind   string  `json:"kind" bson:"kind"` // bar | line
-	Title  string  `json:"title" bson:"title"`
-	Points []Point `json:"points" bson:"points"`
+	Kind   string  `json:"kind"` // bar | line
+	Title  string  `json:"title"`
+	Points []Point `json:"points"`
 }
 
 type Point struct {
-	Label  string  `json:"label" bson:"label"`
-	Rupees float64 `json:"rupees" bson:"rupees"`
+	Label  string  `json:"label"`
+	Rupees float64 `json:"rupees"`
 }
 
 // Answer is what the model returns and the UI renders: the conclusion first, then the numbers behind it.
 type Answer struct {
-	Conclusion string   `json:"conclusion" bson:"conclusion"`
-	Metrics    []Metric `json:"metrics" bson:"metrics"`
-	Chart      *Chart   `json:"chart,omitempty" bson:"chart,omitempty"`
-	Insights   []string `json:"insights" bson:"insights"`
-	Links      []Link   `json:"links" bson:"links"`
+	Conclusion string   `json:"conclusion"`
+	Metrics    []Metric `json:"metrics"`
+	Chart      *Chart   `json:"chart,omitempty"`
+	Insights   []string `json:"insights"`
+	Links      []Link   `json:"links"`
 }
 
 // ChatMsg is one stored turn; Content is what the model sees on later turns (an answer's conclusion), Answer is what the UI shows.
 type ChatMsg struct {
-	Role    string  `json:"role" bson:"role"`
-	Content string  `json:"content" bson:"content"`
-	Answer  *Answer `json:"answer,omitempty" bson:"answer,omitempty"`
+	Role    string  `json:"role"`
+	Content string  `json:"content"`
+	Answer  *Answer `json:"answer,omitempty"`
 }
 
 type chatDoc struct {
-	ID        bson.ObjectID `json:"id" bson:"_id"`
-	Title     string        `json:"title" bson:"title"`
-	Messages  []ChatMsg     `json:"messages,omitempty" bson:"messages"`
-	CreatedAt time.Time     `json:"createdAt" bson:"createdAt"`
-	UpdatedAt time.Time     `json:"updatedAt" bson:"updatedAt"`
+	ID        bson.ObjectID `json:"id" db:"id"`
+	Title     string        `json:"title" db:"title"`
+	Messages  []ChatMsg     `json:"messages,omitempty" db:"messages"`
+	CreatedAt time.Time     `json:"createdAt" db:"created_at"`
+	UpdatedAt time.Time     `json:"updatedAt" db:"updated_at"`
 }
 
 // appLinks are the pages an answer may point to. Anything else the model invents is dropped.
@@ -286,9 +286,8 @@ func (s *Service) saveChat(ctx context.Context, id bson.ObjectID, msgs []ChatMsg
 	if len(msgs) > 0 {
 		title = clip(msgs[0].Content, 60)
 	}
-	_, err := s.chats.UpdateOne(ctx, bson.M{"_id": id},
-		bson.M{"$set": bson.M{"messages": msgs, "updatedAt": now.UTC()}, "$setOnInsert": bson.M{"title": title, "createdAt": now.UTC()}},
-		options.UpdateOne().SetUpsert(true))
+	_, err := s.db.Exec(ctx, `INSERT INTO ledger.ai_chats (user_id, id, title, messages, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)
+		ON CONFLICT (user_id, id) DO UPDATE SET messages = EXCLUDED.messages, updated_at = EXCLUDED.updated_at`, s.db.UserID, id, title, msgs, now.UTC())
 	return err
 }
 
@@ -371,18 +370,12 @@ func (c *Controller) Chat(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Controller) Chats(w http.ResponseWriter, r *http.Request) {
-	cur, err := c.svc.chats.Find(r.Context(), bson.M{},
-		options.Find().SetProjection(bson.M{"title": 1, "updatedAt": 1, "createdAt": 1}).SetSort(bson.M{"updatedAt": -1}).SetLimit(maxChats))
-	var out []chatDoc
-	if err == nil {
-		err = cur.All(r.Context(), &out)
-	}
+	pg := c.svc.db
+	out, err := db.All[chatDoc](r.Context(), pg, `SELECT id, title, created_at, updated_at FROM ledger.ai_chats WHERE user_id = $1
+		ORDER BY updated_at DESC LIMIT $2`, pg.UserID, maxChats)
 	if err != nil {
 		httpx.Err(w, 500, "could not load chats")
 		return
-	}
-	if out == nil {
-		out = []chatDoc{}
 	}
 	httpx.WriteJSON(w, 200, out)
 }
@@ -392,11 +385,12 @@ func (c *Controller) ChatGet(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var d chatDoc
-	switch err := c.svc.chats.FindOne(r.Context(), bson.M{"_id": id}).Decode(&d); err {
-	case nil:
+	pg := c.svc.db
+	d, err := db.Get[chatDoc](r.Context(), pg, `SELECT id, title, messages, created_at, updated_at FROM ledger.ai_chats WHERE user_id = $1 AND id = $2`, pg.UserID, id)
+	switch {
+	case err == nil:
 		httpx.WriteJSON(w, 200, d)
-	case mongo.ErrNoDocuments:
+	case errors.Is(err, db.ErrNotFound):
 		httpx.Err(w, 404, "chat not found")
 	default:
 		httpx.Err(w, 500, "could not load chat")
@@ -408,7 +402,7 @@ func (c *Controller) ChatDelete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if _, err := c.svc.chats.DeleteOne(r.Context(), bson.M{"_id": id}); err != nil {
+	if _, err := c.svc.db.Exec(r.Context(), `DELETE FROM ledger.ai_chats WHERE user_id = $1 AND id = $2`, c.svc.db.UserID, id); err != nil {
 		httpx.Err(w, 500, "could not delete chat")
 		return
 	}

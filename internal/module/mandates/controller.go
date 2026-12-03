@@ -2,12 +2,12 @@ package mandates
 
 import (
 	"errors"
+	"ledger-backend/internal/db"
 	"log"
 	"net/http"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"ledger-backend/internal/httpx"
 )
@@ -46,7 +46,11 @@ func (c *Controller) Create(w http.ResponseWriter, r *http.Request) {
 		httpx.Err(w, 400, msg)
 		return
 	}
-	if err := c.svc.Create(r.Context(), m); err != nil {
+	switch err := c.svc.Create(r.Context(), m); {
+	case db.IsMissingRef(err):
+		httpx.Err(w, 400, "account or category not found")
+		return
+	case err != nil:
 		httpx.Err(w, 500, "could not create mandate")
 		return
 	}
@@ -112,7 +116,9 @@ func done(w http.ResponseWriter, err error, verb string) {
 	switch {
 	case err == nil:
 		w.WriteHeader(204)
-	case errors.Is(err, mongo.ErrNoDocuments):
+	case db.IsMissingRef(err):
+		httpx.Err(w, 400, "account or category not found")
+	case errors.Is(err, db.ErrNotFound):
 		httpx.Err(w, 404, "mandate not found")
 	default:
 		httpx.Err(w, 500, "could not "+verb+" mandate")

@@ -1,10 +1,6 @@
 package httpx
 
-import (
-	"strconv"
-
-	"go.mongodb.org/mongo-driver/v2/bson"
-)
+import "strconv"
 
 // PageQuery is the body of every paged list (POST .../search): which page, a text search, a sort and per-list filters.
 type PageQuery struct {
@@ -39,25 +35,24 @@ func (p *PageQuery) Check(defLimit, maxLimit int64) string {
 
 func (p PageQuery) Skip() int64 { return (p.Page - 1) * p.Limit }
 
-// SortBy turns the requested sort into a Mongo sort. fields maps the names clients may sort by to stored fields; def is used when none is
-// asked for. _id is always the last key so rows with equal values never move between pages.
-func (p PageQuery) SortBy(fields map[string]string, def bson.D) (bson.D, string) {
+// SortBy turns the requested sort into an ORDER BY list. fields maps the names clients may sort by to SQL expressions, so nothing a
+// client sends reaches the query. def is used when none is asked for. id is always the last key so rows never move between pages.
+func (p PageQuery) SortBy(fields map[string]string, def string) (string, string) {
 	if p.Sort.Field == "" {
 		return def, ""
 	}
 	stored, ok := fields[p.Sort.Field]
 	if !ok {
-		return nil, "sort.field is not sortable"
+		return "", "sort.field is not sortable"
 	}
-	dir := 1
+	dir := " ASC"
 	if p.Sort.Dir == "desc" {
-		dir = -1
+		dir = " DESC"
 	}
-	out := bson.D{{Key: stored, Value: dir}}
-	if stored != "_id" {
-		out = append(out, bson.E{Key: "_id", Value: dir})
+	if stored == "id" {
+		return stored + dir, ""
 	}
-	return out, ""
+	return stored + dir + ", id" + dir, ""
 }
 
 // Pages is how many pages total rows make at limit per page.

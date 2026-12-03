@@ -4,18 +4,15 @@ package views
 import (
 	"context"
 	"errors"
+	"ledger-backend/internal/db"
 	"log"
 	"net/http"
 	"strings"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"ledger-backend/internal/httpx"
 )
-
-const Collection = "saved_views"
 
 var ErrInvalid = errors.New("invalid view")
 
@@ -25,18 +22,14 @@ const maxViews = 30
 var filterKeys = map[string]bool{"q": true, "category_id": true, "account_id": true, "direction": true, "from": true, "to": true, "min": true, "max": true, "owed": true, "type": true}
 
 type View struct {
-	ID     bson.ObjectID     `bson:"_id" json:"id"`
-	Name   string            `bson:"name" json:"name"`
-	Filter map[string]string `bson:"filter" json:"filter"`
+	ID     bson.ObjectID     `db:"id" json:"id"`
+	Name   string            `db:"name" json:"name"`
+	Filter map[string]string `db:"filter" json:"filter"`
 }
 
-type Service struct{ col *mongo.Collection }
+type Service struct{ db *db.DB }
 
-func NewService(ctx context.Context, db *mongo.Database) (*Service, error) {
-	col := db.Collection(Collection)
-	_, err := col.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{Key: "name", Value: 1}}, Options: options.Index().SetUnique(true)})
-	return &Service{col}, err
-}
+func NewService(d *db.DB) *Service { return &Service{d} }
 
 // Save stores the view under its name, replacing an older view of that name (one upsert, so a double click cannot make two).
 func (s *Service) Save(ctx context.Context, name string, filter map[string]string) error {
@@ -49,30 +42,22 @@ func (s *Service) Save(ctx context.Context, name string, filter map[string]strin
 			return ErrInvalid
 		}
 	}
-	if n, err := s.col.CountDocuments(ctx, bson.M{"name": bson.M{"$ne": name}}); err != nil {
-		return err
-	} else if n >= maxViews {
+	// An existing name is always replaced; a new one only while there is room.
+	err := s.db.One(ctx, `INSERT INTO ledger.saved_views (user_id, id, name, filter)
+		SELECT $1, $2, $3::text, $4::jsonb WHERE (SELECT count(*) FROM ledger.saved_views WHERE user_id = $1 AND name <> $3::text) < $5
+		ON CONFLICT (user_id, name) DO UPDATE SET filter = excluded.filter`, s.db.UserID, bson.NewObjectID(), name, filter, maxViews)
+	if errors.Is(err, db.ErrNotFound) {
 		return ErrInvalid
 	}
-	_, err := s.col.UpdateOne(ctx, bson.M{"name": name}, bson.M{"$set": bson.M{"filter": filter}, "$setOnInsert": bson.M{"_id": bson.NewObjectID()}}, options.UpdateOne().SetUpsert(true))
 	return err
 }
 
 func (s *Service) Delete(ctx context.Context, id bson.ObjectID) error {
-	res, err := s.col.DeleteOne(ctx, bson.M{"_id": id})
-	if err == nil && res.DeletedCount == 0 {
-		err = mongo.ErrNoDocuments
-	}
-	return err
+	return s.db.One(ctx, `DELETE FROM ledger.saved_views WHERE user_id = $1 AND id = $2`, s.db.UserID, id)
 }
 
 func (s *Service) List(ctx context.Context) ([]View, error) {
-	cur, err := s.col.Find(ctx, bson.D{}, options.Find().SetSort(bson.D{{Key: "name", Value: 1}}))
-	if err != nil {
-		return nil, err
-	}
-	out := []View{}
-	return out, cur.All(ctx, &out)
+	return db.All[View](ctx, s.db, `SELECT id, name, filter FROM ledger.saved_views WHERE user_id = $1 ORDER BY name`, s.db.UserID)
 }
 
 type Controller struct{ svc *Service }
@@ -115,7 +100,7 @@ func (c *Controller) Delete(w http.ResponseWriter, r *http.Request) {
 	switch err := c.svc.Delete(r.Context(), id); {
 	case err == nil:
 		w.WriteHeader(204)
-	case errors.Is(err, mongo.ErrNoDocuments):
+	case errors.Is(err, db.ErrNotFound):
 		httpx.Err(w, 404, "view not found")
 	default:
 		httpx.Err(w, 500, "could not delete view")

@@ -2,17 +2,16 @@ package main
 
 import (
 	"context"
+	"github.com/jackc/pgx/v5"
+	"ledger-backend/internal/db"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
 	"github.com/joho/godotenv"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"ledger-backend/internal/cwlog"
 	"ledger-backend/internal/middleware"
@@ -42,17 +41,6 @@ import (
 	"ledger-backend/internal/module/views"
 	"ledger-backend/internal/nim"
 )
-
-// people is the list of name prefixes from PEOPLE (default "ME"), upper-cased.
-func people() []string {
-	var out []string
-	for _, n := range strings.Split(envOr("PEOPLE", "ME"), ",") {
-		if n = strings.ToUpper(strings.TrimSpace(n)); n != "" {
-			out = append(out, n)
-		}
-	}
-	return out
-}
 
 func envOr(k, def string) string {
 	if v := os.Getenv(k); v != "" {
@@ -96,7 +84,7 @@ func main() {
 	}()
 	model := mustEnv("GEMINI_MODEL") // gemini-3.1-flash-lite: 15 requests/min, 500/day, 250K tokens/min on the free tier
 	port := mustEnv("PORT")
-	// One budget for connecting every user's cluster and building their services (index creation); slow Atlas links need more than 10s.
+	// One budget for connecting, migrating and building every user's services; a sleeping database needs a few seconds to wake.
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -120,28 +108,22 @@ func main() {
 	store, err := vehicles.NewStore(ctx, os.Getenv("S3_BUCKET"))
 	check(err)
 
-	// Every user gets their own cluster, database, services and background jobs; the API key picks which one answers.
-	// PEOPLE is a comma-separated list of names (default ME). A person is on when <NAME>_SECRET is set, and then needs <NAME>_MONGODB_URI, _MONGODB_DB and _HOLDER (_PARSE_HINT is optional).
-	var users []user
-	for _, p := range people() {
-		if os.Getenv(p+"_SECRET") != "" {
-			users = append(users, user{strings.ToLower(p), os.Getenv(p + "_SECRET"), mustEnv(p + "_MONGODB_URI"), mustEnv(p + "_MONGODB_DB"), mustEnv(p + "_HOLDER"), os.Getenv(p + "_PARSE_HINT")})
-		}
-	}
+	pool, err := db.Open(ctx, mustEnv("DATABASE_URL"), cwlog.Postgres())
+	check(err)
+	check(db.Migrate(ctx, pool))
+
+	// Every user gets their own services, caches and background jobs over the shared database; the API key picks which set answers.
+	// People are rows of ledger.users; one is on when api_key_hash is set. A change to that table needs a restart.
+	rows, err := pool.Query(ctx, `SELECT id, name, holder, parse_hint, api_key_hash FROM ledger.users WHERE api_key_hash IS NOT NULL ORDER BY id`)
+	check(err)
+	users, err := pgx.CollectRows(rows, pgx.RowToStructByPos[user])
+	check(err)
 	if len(users) == 0 {
-		fatalf("set <NAME>_SECRET (default name ME) with its MONGODB_URI / MONGODB_DB / HOLDER; see .env.example")
+		fatalf("no user can sign in: set api_key_hash on a row of ledger.users (see README)")
 	}
-	seenName, seenKey := map[string]bool{}, map[string]bool{}
 	var tenants []middleware.Tenant
 	for _, u := range users {
-		if u.Name == "" || u.APISecret == "" || u.MongoURI == "" || u.DB == "" || u.Holder == "" || seenName[u.Name] || seenKey[u.APISecret] {
-			fatalf("%q needs its own secret, mongodb_uri, db and holder (two people cannot share a secret)", u.Name)
-		}
-		seenName[u.Name], seenKey[u.APISecret] = true, true
-		client, err := mongo.Connect(options.Client().ApplyURI(u.MongoURI).SetMonitor(cwlog.Mongo(u.Name)))
-		check(err)
-		check(client.Ping(ctx, nil))
-		tenants = append(tenants, middleware.Tenant{Key: u.APISecret, Handler: cwlog.Tag(u.Name, build(ctx, client.Database(u.DB), u, chatLLM, parseLLM, store, yahooURL))})
+		tenants = append(tenants, middleware.Tenant{KeyHash: u.KeyHash, Handler: cwlog.Tag(u.Name, build(ctx, db.For(pool, u.ID), u, chatLLM, parseLLM, store, yahooURL))})
 	}
 
 	// Every endpoint lives under /finance/api, e.g. /finance/api/transactions.
@@ -152,60 +134,52 @@ func main() {
 	fatalf("%v", http.ListenAndServe(":"+port, cwlog.Requests(root)))
 }
 
-// user is one person's slice of the app: a cluster and database of their own and the key that reaches it.
-// Holder is the name on their bank accounts (so own-account moves read as transfers); ParseHint is optional extra SMS-parsing rules.
-type user struct{ Name, APISecret, MongoURI, DB, Holder, ParseHint string }
+// user is a row of ledger.users. Holder is the name on their bank accounts (so own-account moves read as transfers);
+// ParseHint is optional extra SMS-parsing rules.
+type user struct {
+	ID                      int64
+	Name, Holder, ParseHint string
+	KeyHash                 []byte
+}
 
-// build wires every module over one user's database and returns their API.
-func build(ctx context.Context, db *mongo.Database, u user, chatLLM, parseLLM *nim.Client, store *vehicles.Store, yahooURL string) http.Handler {
+// build wires every module over one user's rows and returns their API.
+func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client, store *vehicles.Store, yahooURL string) http.Handler {
 	// The slowest pages answer from memory for a short while. Any write through the API or a newly parsed transaction empties it.
 	cache := middleware.NewCache(45*time.Second, "/dashboard", "/dashboard/daily", "/dashboard/networth", "/insights", "/insights/patterns")
-	apiKey := middleware.APIKey(u.APISecret)
-	auth := func(h http.Handler) http.Handler { return apiKey(cache.Wrap(h)) } // the key is checked before the cache is read
-	jobs := cwlog.WithUser(context.Background(), u.Name)                       // labels the background jobs' log events
-	rawSvc := raw_transactions.NewService(db)
-	catSvc, err := categories.NewService(ctx, db)
+	auth := cache.Wrap                                   // the key was checked by middleware.ByKey, before any cache is read
+	jobs := cwlog.WithUser(context.Background(), u.Name) // labels the background jobs' log events
+	rawSvc := raw_transactions.NewService(d)
+	catSvc, err := categories.NewService(ctx, d)
 	check(err)
-	vendSvc, err := vendors.NewService(ctx, db)
+	vendSvc := vendors.NewService(d)
+	accSvc, err := accounts.NewService(ctx, d)
 	check(err)
-	accSvc, err := accounts.NewService(ctx, db)
-	check(err)
-	cardSvc, err := cards.NewService(ctx, db)
-	check(err)
-	txSvc, err := transactions.NewService(ctx, db, rawSvc, vendSvc, catSvc, accSvc, cardSvc, parseLLM, parseLLM.Model)
+	cardSvc := cards.NewService(d)
+	txSvc, err := transactions.NewService(ctx, d, rawSvc, vendSvc, catSvc, accSvc, cardSvc, parseLLM, parseLLM.Model)
 	check(err)
 	txSvc.Holder, txSvc.ParseHint = u.Holder, u.ParseHint
 	txSvc.OnInsert = cache.Clear
 	vendSvc.OnChange = txSvc.Resync
-	emiSvc, err := emis.NewService(ctx, db)
-	check(err)
-	fundSvc, err := funds.NewService(ctx, db)
-	check(err)
-	stockSvc := stocks.NewService(db, stocks.NewYahoo(yahooURL))
+	emiSvc := emis.NewService(d)
+	fundSvc := funds.NewService(d)
+	stockSvc := stocks.NewService(d, stocks.NewYahoo(yahooURL))
 	stockSvc.OnRefresh = cache.Clear
-	alertSvc, err := alerts.NewService(ctx, db, stockSvc, fundSvc)
-	check(err)
+	alertSvc := alerts.NewService(d, stockSvc, fundSvc)
 	go alertSvc.Run(jobs, 5*time.Minute)
-	portSvc, err := portfolio.NewService(ctx, db, fundSvc, stockSvc, accSvc)
-	check(err)
-	profSvc := profile.NewService(db)
-	mandSvc := mandates.NewService(db)
-	jogSvc := brainjogger.NewService(db)
+	portSvc := portfolio.NewService(d, fundSvc, stockSvc, accSvc)
+	profSvc := profile.NewService(d)
+	mandSvc := mandates.NewService(d)
+	jogSvc := brainjogger.NewService(d)
 	go jogSvc.Run(jobs, 30*time.Second)
-	vehSvc, err := vehicles.NewService(ctx, db, store, jogSvc)
-	check(err)
+	vehSvc := vehicles.NewService(d, store, jogSvc)
 	go vehSvc.Run(jobs, time.Hour)
-	budSvc, err := budgets.NewService(ctx, db)
-	check(err)
-	viewSvc, err := views.NewService(ctx, db)
-	check(err)
-	dashSvc := dashboard.NewService(db, accSvc, cardSvc, profSvc, emiSvc, fundSvc, stockSvc, mandSvc, chatLLM)
-	snapSvc, err := snapshots.NewService(ctx, db, accSvc, cardSvc, emiSvc, fundSvc, stockSvc, profSvc)
-	check(err)
+	budSvc := budgets.NewService(d)
+	viewSvc := views.NewService(d)
+	dashSvc := dashboard.NewService(d, accSvc, cardSvc, profSvc, emiSvc, fundSvc, stockSvc, mandSvc, chatLLM)
+	snapSvc := snapshots.NewService(d, accSvc, cardSvc, emiSvc, fundSvc, stockSvc, profSvc)
 	dashSvc.UseSnapshots(snapSvc)
-	insSvc := insights.NewService(db)
-	copSvc, err := copilot.NewService(ctx, db, accSvc, cardSvc, profSvc, emiSvc, fundSvc, mandSvc, budSvc, catSvc, insSvc, snapSvc, jogSvc)
-	check(err)
+	insSvc := insights.NewService(d)
+	copSvc := copilot.NewService(d, accSvc, cardSvc, profSvc, emiSvc, fundSvc, mandSvc, budSvc, catSvc, insSvc, snapSvc, jogSvc)
 	dashSvc.UseCopilot(copSvc)
 	// Rules run every 15 minutes and whenever a parsed message lands.
 	go copSvc.Run(jobs, 15*time.Minute)
@@ -214,8 +188,8 @@ func build(ctx context.Context, db *mongo.Database, u user, chatLLM, parseLLM *n
 
 	go rawSvc.Sweep(jobs, time.Hour) // raw messages go after 5 days; transactions stay
 
-	// Parse messages as ledger-api inserts them (change stream); sequential, so one LLM call at a time.
-	// The watcher also fires on every (re)connect, which catches up anything missed while we were down.
+	// Parse messages as ledger-api inserts them; sequential, so one LLM call at a time.
+	// The watcher fires once at start, which catches up anything missed while we were down.
 	trigger := make(chan struct{}, 1)
 	go rawSvc.WatchInserts(jobs, func() {
 		select {
@@ -252,7 +226,7 @@ func build(ctx context.Context, db *mongo.Database, u user, chatLLM, parseLLM *n
 	mux := http.NewServeMux()
 	categories.RegisterRoutes(mux, categories.NewController(catSvc), auth)
 	vendors.RegisterRoutes(mux, vendors.NewController(vendSvc), auth)
-	debts.RegisterRoutes(mux, debts.NewController(debts.NewService(db)), auth)
+	debts.RegisterRoutes(mux, debts.NewController(debts.NewService(d)), auth)
 	accounts.RegisterRoutes(mux, accounts.NewController(accSvc), auth)
 	cards.RegisterRoutes(mux, cards.NewController(cardSvc), auth)
 	transactions.RegisterRoutes(mux, transactions.NewController(txSvc), auth)
@@ -270,9 +244,9 @@ func build(ctx context.Context, db *mongo.Database, u user, chatLLM, parseLLM *n
 	copilot.RegisterRoutes(mux, copilot.NewController(copSvc), auth)
 	views.RegisterRoutes(mux, views.NewController(viewSvc), auth)
 	snapshots.RegisterRoutes(mux, snapshots.NewController(snapSvc), auth)
-	statements.RegisterRoutes(mux, statements.NewController(statements.NewService(db, accSvc, vendSvc, catSvc, u.Holder)), auth)
+	statements.RegisterRoutes(mux, statements.NewController(statements.NewService(d, accSvc, vendSvc, catSvc, u.Holder)), auth)
 	vehicles.RegisterRoutes(mux, vehicles.NewController(vehSvc), auth)
-	purge.RegisterRoutes(mux, purge.NewController(purge.NewService(db, accSvc)), auth)
+	purge.RegisterRoutes(mux, purge.NewController(purge.NewService(d)), auth)
 
 	return mux
 }

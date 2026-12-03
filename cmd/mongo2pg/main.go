@@ -1,33 +1,44 @@
-// Command mongo2pg copies every person's MongoDB data into Postgres. It only reads MongoDB.
-// Safe to re-run: each run replaces that person's rows in ledger.mongo_docs and rebuilds the
-// per-collection tables it generated.
+// Command mongo2pg copies every person's MongoDB data into Postgres: first as documents into ledger.mongo_docs, then from there into
+// the typed tables, and checks that counts and money totals match. It only reads MongoDB, and it is one transaction: a failure or a
+// mismatch leaves Postgres as it was.
 //
 //	DATABASE_URL=postgres://... go run ./cmd/mongo2pg     (from ledger-backend, reads .env)
 //
-// ponytail: column types are inferred from the data, with no foreign keys between collections;
-// each module's port replaces its generated table with a designed one.
+// Once the typed tables hold rows it refuses to run without -replace, which throws away everything written to Postgres since.
+// -from-docs skips MongoDB and rebuilds the typed tables from the documents already copied.
 package main
 
 import (
 	"bufio"
 	"context"
 	_ "embed"
+	"errors"
+	"flag"
 	"fmt"
 	"log"
-	"maps"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"ledger-backend/internal/db"
 )
 
-//go:embed tables.sql
-var buildTable string
+//go:embed move.sql
+var moveSQL string
+
+//go:embed check.sql
+var checkSQL string
+
+// typed is every table move.sql fills, children before the rows they point at.
+var typed = []string{"vehicles", "jogger_lists", "jogger_push", "alerts", "saved_views", "ai_chats", "copilot_settings", "nudges", "nudge_mutes",
+	"wants", "daily_snapshots", "networth_months", "profiles", "income", "portfolio_targets", "stocks", "genius_sips", "funds", "budgets",
+	"debts", "mandates", "emis", "card_payments", "transactions", "credit_cards", "vendors", "categories", "accounts"}
 
 const schema = `
 CREATE TABLE IF NOT EXISTS ledger.mongo_docs (
@@ -43,56 +54,94 @@ const rawUpsert = `
 INSERT INTO ledger.raw_transactions (id, user_id, message, received_at, status, fail_reason)
 SELECT doc->'_id'->>'$oid', user_id, doc->>'message', (doc->'received_at'->>'$date')::timestamptz,
        doc->>'status', doc->>'fail_reason'
-FROM ledger.mongo_docs WHERE user_id = $1 AND collection = 'raw_transactions'
+FROM ledger.mongo_docs WHERE collection = 'raw_transactions'
 ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, fail_reason = EXCLUDED.fail_reason`
 
 func main() {
+	replace := flag.Bool("replace", false, "overwrite typed tables that already hold rows")
+	fromDocs := flag.Bool("from-docs", false, "do not read MongoDB; rebuild from ledger.mongo_docs")
+	flag.Parse()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	env := readEnv(".env")
 
-	pg, err := pgx.Connect(ctx, os.Getenv("DATABASE_URL"))
+	pool, err := db.Open(ctx, os.Getenv("DATABASE_URL"))
 	if err != nil {
 		log.Fatal("postgres: ", err)
 	}
-	defer pg.Close(ctx)
-	// One transaction: a failure anywhere leaves Postgres as it was.
-	tx, err := pg.Begin(ctx)
-	if err != nil {
-		log.Fatal(err)
+	defer pool.Close()
+	if err := db.Migrate(ctx, pool); err != nil {
+		log.Fatal("migrate: ", err)
 	}
-	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, schema); err != nil {
-		log.Fatal(err)
-	}
-
-	collections := map[string]bool{} // includes empty ones, which leave no rows in mongo_docs
-	for key, uri := range env {
-		prefix, ok := strings.CutSuffix(key, "_MONGODB_URI")
-		if !ok {
-			continue
-		}
-		if err := copyPerson(ctx, tx, env, prefix, uri, collections); err != nil {
-			log.Fatalf("%s: %s", prefix, strings.ReplaceAll(err.Error(), uri, "<uri>"))
-		}
-	}
-	if _, err := tx.Exec(ctx, buildTable); err != nil {
-		log.Fatal(err)
-	}
-	for _, name := range slices.Sorted(maps.Keys(collections)) {
-		var result string
-		if err := tx.QueryRow(ctx, `SELECT pg_temp.build_table($1)`, name).Scan(&result); err != nil {
-			log.Fatalf("table %s: %s", name, err)
-		}
-		fmt.Println("ledger."+name+":", result)
-	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error { return run(ctx, tx, *replace, *fromDocs) }); err != nil {
 		log.Fatal(err)
 	}
 	fmt.Println("committed")
 }
 
-func copyPerson(ctx context.Context, tx pgx.Tx, env map[string]string, prefix, uri string, collections map[string]bool) error {
+func run(ctx context.Context, tx pgx.Tx, replace, fromDocs bool) error {
+	if _, err := tx.Exec(ctx, schema); err != nil {
+		return err
+	}
+	if !fromDocs {
+		env := readEnv(".env")
+		for key, uri := range env {
+			prefix, ok := strings.CutSuffix(key, "_MONGODB_URI")
+			if !ok {
+				continue
+			}
+			if err := copyPerson(ctx, tx, env, prefix, uri); err != nil {
+				return fmt.Errorf("%s: %s", prefix, strings.ReplaceAll(err.Error(), uri, "<uri>"))
+			}
+		}
+	}
+	for _, t := range typed {
+		if !replace {
+			var has bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ledger.`+t+`)`).Scan(&has); err != nil {
+				return err
+			}
+			if has {
+				return fmt.Errorf("ledger.%s already has rows; pass -replace to overwrite them with the MongoDB copy", t)
+			}
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM ledger.`+t+` WHERE user_id IN (SELECT user_id FROM ledger.mongo_docs)`); err != nil {
+			return fmt.Errorf("clear %s: %w", t, err)
+		}
+	}
+	if _, err := tx.Exec(ctx, moveSQL); err != nil {
+		var pg *pgconn.PgError
+		if errors.As(err, &pg) {
+			return fmt.Errorf("move: %s (%s) on %s", pg.Message, pg.Detail, pg.TableName)
+		}
+		return fmt.Errorf("move: %w", err)
+	}
+	if _, err := tx.Exec(ctx, rawUpsert); err != nil {
+		return err
+	}
+	rows, err := tx.Query(ctx, checkSQL)
+	if err != nil {
+		return fmt.Errorf("check: %w", err)
+	}
+	type diff struct {
+		Name            string
+		UserID          int64
+		Mongo, Postgres string
+	}
+	diffs, err := pgx.CollectRows(rows, pgx.RowToStructByPos[diff])
+	if err != nil {
+		return fmt.Errorf("check: %w", err)
+	}
+	for _, d := range diffs {
+		fmt.Printf("MISMATCH user %d, %s: mongo %s, postgres %s\n", d.UserID, d.Name, d.Mongo, d.Postgres)
+	}
+	if len(diffs) > 0 {
+		return fmt.Errorf("%d figures differ; nothing was changed", len(diffs))
+	}
+	fmt.Println("counts and totals match")
+	return nil
+}
+
+func copyPerson(ctx context.Context, tx pgx.Tx, env map[string]string, prefix, uri string) error {
 	client, err := mongo.Connect(options.Client().ApplyURI(uri))
 	if err != nil {
 		return err
@@ -102,9 +151,13 @@ func copyPerson(ctx context.Context, tx pgx.Tx, env map[string]string, prefix, u
 
 	var userID int64
 	// DO UPDATE (to the same value) so that an existing row still returns its id.
-	err = tx.QueryRow(ctx, `INSERT INTO ledger.users (name, holder, parse_hint) VALUES ($1, $2, $3)
-		ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id`,
-		strings.ToLower(prefix), env[prefix+"_HOLDER"], env[prefix+"_PARSE_HINT"]).Scan(&userID)
+	// The web app and the phone shortcut already send <NAME>_SECRET, so it becomes both keys; only its hash is stored.
+	// A key already on the row for the phone is kept.
+	err = tx.QueryRow(ctx, `INSERT INTO ledger.users (name, holder, parse_hint, api_key_hash, ingest_key_hash)
+		VALUES ($1, $2, $3, sha256(convert_to(nullif($4, ''), 'UTF8')), sha256(convert_to(nullif($4, ''), 'UTF8')))
+		ON CONFLICT (name) DO UPDATE SET api_key_hash = coalesce(EXCLUDED.api_key_hash, ledger.users.api_key_hash),
+			ingest_key_hash = coalesce(ledger.users.ingest_key_hash, EXCLUDED.ingest_key_hash) RETURNING id`,
+		strings.ToLower(prefix), env[prefix+"_HOLDER"], env[prefix+"_PARSE_HINT"], env[prefix+"_SECRET"]).Scan(&userID)
 	if err != nil {
 		return err
 	}
@@ -117,7 +170,6 @@ func copyPerson(ctx context.Context, tx pgx.Tx, env map[string]string, prefix, u
 		return err
 	}
 	for _, name := range names {
-		collections[name] = true
 		cur, err := db.Collection(name).Find(ctx, bson.M{})
 		if err != nil {
 			return err
@@ -150,8 +202,7 @@ func copyPerson(ctx context.Context, tx pgx.Tx, env map[string]string, prefix, u
 		}
 		fmt.Println(prefix, name, got)
 	}
-	_, err = tx.Exec(ctx, rawUpsert, userID)
-	return err
+	return nil
 }
 
 func readEnv(path string) map[string]string {

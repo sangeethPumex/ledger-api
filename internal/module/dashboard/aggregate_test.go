@@ -2,54 +2,54 @@ package dashboard
 
 import (
 	"context"
-	"os"
+	"ledger-backend/internal/db/dbtest"
 	"testing"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"ledger-backend/internal/ist"
 )
 
-// Needs a real MongoDB (5.2+ for $topN), e.g. MONGODB_TEST_URI=mongodb://localhost:27017. Skipped otherwise.
+// Needs DATABASE_TEST_URL.
 func TestAggregate(t *testing.T) {
-	uri := os.Getenv("MONGODB_TEST_URI")
-	if uri == "" {
-		t.Skip("MONGODB_TEST_URI not set")
-	}
-	ctx := context.Background()
-	client, err := mongo.Connect(options.Client().ApplyURI(uri))
-	if err != nil {
-		t.Fatal(err)
-	}
-	db := client.Database("catalyst_dashboard_test")
-	defer db.Drop(ctx)
-
+	d, ctx := dbtest.New(t), context.Background()
 	food := bson.NewObjectID()
-	_, _ = db.Collection("categories").InsertOne(ctx, bson.M{"_id": food, "name": "Food"})
-	day := func(d int) time.Time { return time.Date(2026, 10, d, 10, 0, 0, 0, ist.Loc).UTC() }
-	_, err = db.Collection("transactions").InsertMany(ctx, []bson.M{
-		{"type": "income", "direction": "credit", "amount_paise": 100000, "occurred_at": day(1), "raw_vendor": "ACME"},
-		{"type": "expense", "direction": "debit", "amount_paise": 2000, "occurred_at": day(2), "category_id": food, "raw_vendor": "Swiggy"},
-		{"type": "expense", "direction": "debit", "amount_paise": 500, "occurred_at": day(2), "raw_vendor": "Shop"},
-		{"type": "emi", "direction": "debit", "amount_paise": 7000, "occurred_at": day(3), "raw_vendor": "Bank"},
-		{"type": "transfer", "direction": "credit", "amount_paise": 99999, "occurred_at": day(3)}, // never counted
-		{"type": "refund", "direction": "credit", "amount_paise": 5, "occurred_at": day(3)},       // never counted
-		{"type": "expense", "direction": "debit", "amount_paise": 9999, "occurred_at": day(25)},   // outside the window
-	})
+	_, err := d.Exec(ctx, `INSERT INTO ledger.categories (user_id, id, name) VALUES ($1, $2, 'Food')`, d.UserID, food)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	s := &Service{txs: db.Collection("transactions")}
-	flows, days, err := s.aggregate(ctx, time.Date(2026, 10, 1, 0, 0, 0, 0, ist.Loc), time.Date(2026, 10, 10, 0, 0, 0, 0, ist.Loc))
+	add := func(typ, direction string, paise int64, day int, cat *bson.ObjectID, vendor string) {
+		t.Helper()
+		_, err := d.Exec(ctx, `INSERT INTO ledger.transactions (user_id, id, raw_id, type, direction, amount_paise, occurred_at, received_at, category_id, raw_vendor)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9)`, d.UserID, bson.NewObjectID(), bson.NewObjectID(), typ, direction, paise,
+			time.Date(2026, 10, day, 10, 0, 0, 0, ist.Loc), cat, vendor)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("income", "credit", 100000, 1, nil, "ACME")
+	add("expense", "debit", 2000, 2, &food, "Swiggy")
+	add("expense", "debit", 500, 2, nil, "Shop")
+	add("emi", "debit", 7000, 3, nil, "Bank")
+	add("transfer", "credit", 99999, 3, nil, "")        // never counted
+	add("refund", "credit", 5, 3, nil, "")              // never counted
+	add("expense", "debit", 9999, 25, nil, "")          // outside the window
+	add("card_bill_payment", "debit", 4000, 4, nil, "") // only in cardPayments
+	s := &Service{db: d}
+	from, to := time.Date(2026, 10, 1, 0, 0, 0, 0, ist.Loc), time.Date(2026, 10, 10, 0, 0, 0, 0, ist.Loc)
+	flows, days, err := s.aggregate(ctx, from, to)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := map[string]int64{}
 	for _, f := range flows {
+		if f.ID.Dir == "vendor" {
+			continue
+		}
+		if len(f.Txns) != 1 || f.Txns[0].Paise != f.Paise || f.Txns[0].At.IsZero() {
+			t.Errorf("%s txns %+v", f.ID.Name, f.Txns)
+		}
 		got[f.ID.Dir+"/"+f.ID.Name] = f.Paise
 	}
 	want := map[string]int64{"in/ACME": 100000, "out/Food": 2000, "out/Uncategorised": 500, "out/EMIs": 7000}
@@ -63,5 +63,30 @@ func TestAggregate(t *testing.T) {
 	}
 	if len(days) != 2 || days[0].ID != "2026-10-02" || days[0].Sum != 2500 || days[0].Top.Vendor != "Swiggy" || days[0].Top.Cat != "Food" {
 		t.Errorf("days %+v", days)
+	}
+	bills, err := s.cardPayments(ctx, from, to, names{})
+	if err != nil || bills == nil || bills.Paise != 4000 || bills.Count != 1 {
+		t.Errorf("card payments %+v %v", bills, err)
+	}
+	recent, err := s.recent(ctx, Range{From: from, To: to}, names{}, 3)
+	if err != nil || len(recent) != 3 {
+		t.Errorf("recent %+v %v", recent, err)
+	}
+	tool, err := s.toolTransactions(ctx, "swig", "2026-10-01", "2026-10-09", 5, to)
+	if err != nil || tool.(map[string]any)["totalRupees"] != 20.0 {
+		t.Errorf("tool %+v %v", tool, err)
+	}
+	if owed, err := s.owedToYou(ctx); err != nil || owed != 0 {
+		t.Error(owed, err)
+	}
+	msgs, id := []ChatMsg{{Role: "user", Content: "hi"}}, bson.NewObjectID()
+	if err := s.saveChat(ctx, id, msgs, to); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.record(ctx, to, Position{NetWorth: 500}); err != nil {
+		t.Fatal(err)
+	}
+	if change, _, ok, err := s.lastMonthChange(ctx, to.AddDate(0, 1, 0), 700); err != nil || !ok || change != 200 {
+		t.Error(change, ok, err)
 	}
 }

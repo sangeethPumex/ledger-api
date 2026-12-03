@@ -6,8 +6,8 @@ import (
 	"strings"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
 
+	"ledger-backend/internal/db"
 	"ledger-backend/internal/httpx"
 )
 
@@ -19,9 +19,9 @@ func (c *Controller) fail(w http.ResponseWriter, err error, what string) {
 	switch {
 	case errors.Is(err, ErrInvalid):
 		httpx.Err(w, 400, "invalid input")
-	case errors.Is(err, mongo.ErrNoDocuments):
+	case errors.Is(err, db.ErrNotFound):
 		httpx.Err(w, 404, "vendor not found")
-	case mongo.IsDuplicateKeyError(err):
+	case db.IsDuplicate(err):
 		httpx.Err(w, 409, "name or alias already used by a vendor")
 	default:
 		httpx.Err(w, 500, "could not "+what)
@@ -54,7 +54,7 @@ func (c *Controller) List(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, 200, vs)
 }
 
-var sortFields = map[string]string{"name": "name", "created": "_id"}
+var sortFields = map[string]string{"name": "lower(name)", "created": "id"}
 
 // Search is the Vendors page's list: POST {page, limit, search, sort:{field,dir}, filter:{category_id, category}}.
 // sort.field is name | created; filter.category_id is a category id and filter.category is none | set.
@@ -67,7 +67,7 @@ func (c *Controller) Search(w http.ResponseWriter, r *http.Request) {
 		httpx.Err(w, 400, msg)
 		return
 	}
-	sort, msg := req.SortBy(sortFields, bson.D{{Key: "name", Value: 1}, {Key: "_id", Value: 1}})
+	sort, msg := req.SortBy(sortFields, "lower(name), id")
 	if msg != "" {
 		httpx.Err(w, 400, msg)
 		return

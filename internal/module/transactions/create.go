@@ -3,6 +3,7 @@ package transactions
 import (
 	"context"
 	"fmt"
+	"github.com/jackc/pgx/v5"
 	"strings"
 	"time"
 
@@ -159,11 +160,10 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*Transaction, err
 	}
 
 	msg := fmt.Sprintf("MANUAL ENTRY %s %s %d %s", t.ID.Hex(), t.OccurredAt.Format(time.RFC3339), t.AmountPaise, t.Type)
-	if _, err := s.rawCol.InsertOne(ctx, bson.M{"_id": t.RawID, "message": msg, "received_at": t.ReceivedAt, "status": raw_transactions.StatusParsed}); err != nil {
-		return nil, err
-	}
-	if _, err := s.col.InsertOne(ctx, t); err != nil {
-		_, _ = s.rawCol.DeleteOne(ctx, bson.M{"_id": t.RawID}) // no orphan stand-in message
+	b := &pgx.Batch{} // one round trip, and both rows or neither
+	raw_transactions.QueueParsed(b, s.db.UserID, t.RawID, msg, t.ReceivedAt)
+	Queue(b, s.db.UserID, &t)
+	if err := s.db.SendBatch(ctx, b).Close(); err != nil {
 		return nil, err
 	}
 	return &t, nil

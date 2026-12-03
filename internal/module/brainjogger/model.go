@@ -10,35 +10,33 @@ import (
 )
 
 const (
-	Collection     = "jogger_lists"
-	PushCollection = "jogger_push"
-	maxPaise       = 10_000_000_000 // sanity cap, as for transactions
-	maxItems       = 100
-	maxLeads       = 5
-	maxLeadMins    = 7 * 24 * 60
+	maxPaise    = 10_000_000_000 // sanity cap, as for transactions
+	maxItems    = 100
+	maxLeads    = 5
+	maxLeadMins = 7 * 24 * 60
 )
 
 // DefaultLeads are the minutes before the due time at which a notification goes out.
 var DefaultLeads = []int{30, 15}
 
 type Item struct {
-	ID       string `bson:"id" json:"id"`
-	Name     string `bson:"name" json:"name"`
-	EstPaise int64  `bson:"est_paise" json:"est_paise"`
-	Bought   bool   `bson:"bought" json:"bought"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	EstPaise int64  `json:"est_paise"`
+	Bought   bool   `json:"bought"`
 }
 
 // List is a shopping list (items with an expected price) or a plain reminder (no items), due at RemindAt.
 type List struct {
-	ID        bson.ObjectID `bson:"_id" json:"id"`
-	Title     string        `bson:"title" json:"title"`
-	Kind      string        `bson:"kind" json:"kind"` // shopping | reminder
-	Note      string        `bson:"note,omitempty" json:"note,omitempty"`
-	RemindAt  time.Time     `bson:"remind_at" json:"remind_at"`
-	LeadMins  []int         `bson:"lead_mins" json:"lead_mins"`
-	Notified  []int         `bson:"notified" json:"-"` // lead times already pushed
-	Items     []Item        `bson:"items" json:"items"`
-	CreatedAt time.Time     `bson:"created_at" json:"created_at"`
+	ID        bson.ObjectID `db:"id" json:"id"`
+	Title     string        `db:"title" json:"title"`
+	Kind      string        `db:"kind" json:"kind"` // shopping | reminder
+	Note      string        `db:"note" json:"note,omitempty"`
+	RemindAt  time.Time     `db:"remind_at" json:"remind_at"`
+	LeadMins  []int         `db:"lead_mins" json:"lead_mins"`
+	Notified  []int         `db:"notified" json:"-"` // lead times already pushed
+	Items     []Item        `db:"items" json:"items"`
+	CreatedAt time.Time     `db:"created_at" json:"created_at"`
 }
 
 type ItemInput struct {
@@ -86,6 +84,7 @@ func (in Input) Parse() (l List, msg string) {
 	leads = slices.Compact(leads)
 
 	items := make([]Item, 0, len(in.Items))
+	seen := map[string]bool{}
 	for _, it := range in.Items {
 		name := strings.TrimSpace(it.Name)
 		if name == "" {
@@ -95,9 +94,10 @@ func (in Input) Parse() (l List, msg string) {
 			return l, "amount out of range"
 		}
 		id := it.ID
-		if id == "" {
+		if id == "" || seen[id] { // ids are unique within a list
 			id = bson.NewObjectID().Hex()
 		}
+		seen[id] = true
 		items = append(items, Item{ID: id, Name: name, EstPaise: it.EstPaise, Bought: it.Bought})
 	}
 	if in.Kind == "shopping" && len(items) == 0 {

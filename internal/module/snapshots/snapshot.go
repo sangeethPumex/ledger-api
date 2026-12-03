@@ -32,46 +32,46 @@ const (
 )
 
 type AccountBal struct {
-	ID    bson.ObjectID `bson:"id" json:"id"`
-	Name  string        `bson:"name" json:"name"`
-	Bank  string        `bson:"bank" json:"bank"`
-	Last4 string        `bson:"last4" json:"last4"`
-	Paise int64         `bson:"paise" json:"paise"`
+	ID    bson.ObjectID `json:"id" db:"id"`
+	Name  string        `json:"name" db:"name"`
+	Bank  string        `json:"bank" db:"bank"`
+	Last4 string        `json:"last4" db:"last4"`
+	Paise int64         `json:"paise" db:"paise"`
 }
 
 // Holding is what was paid for a group of investments and what it was worth. Paise.
 type Holding struct {
-	Invested int64 `bson:"invested" json:"investedPaise"`
-	Value    int64 `bson:"value" json:"valuePaise"`
+	Invested int64 `json:"investedPaise" db:"invested"`
+	Value    int64 `json:"valuePaise" db:"value"`
 }
 
 // Snapshot is one day. All money is paise. Pointers are absent when the figure cannot be known for that day.
 type Snapshot struct {
-	Date string `bson:"_id" json:"date"` // YYYY-MM-DD, IST
+	Date string `json:"date" db:"date"` // YYYY-MM-DD, IST
 
-	Accounts []AccountBal `bson:"accounts" json:"accounts"`
-	Cash     int64        `bson:"cash" json:"cashPaise"` // all accounts together at the end of the day
+	Accounts []AccountBal `json:"accounts" db:"accounts"`
+	Cash     int64        `json:"cashPaise" db:"cash"` // all accounts together at the end of the day
 
-	Stocks Holding `bson:"stocks" json:"stocks"`
-	MF     Holding `bson:"mf" json:"mutualFunds"`
-	Other  Holding `bson:"other" json:"other"`
+	Stocks Holding `json:"stocks" db:"stocks"`
+	MF     Holding `json:"mutualFunds" db:"mf"`
+	Other  Holding `json:"other" db:"other"`
 	// Invested is the cost of all investments, Investments their value. NetWorth = Cash + Investments; Owed is beside it, never subtracted.
-	Invested    int64  `bson:"invested" json:"investedPaise"`
-	Investments int64  `bson:"investments" json:"investmentsPaise"`
-	NetWorth    int64  `bson:"net_worth" json:"netWorthPaise"`
-	Owed        *int64 `bson:"owed,omitempty" json:"owedPaise,omitempty"`          // EMI principal still owed
-	CardUsed    *int64 `bson:"card_used,omitempty" json:"cardUsedPaise,omitempty"` // credit used across cards; live rows only
+	Invested    int64  `json:"investedPaise" db:"invested"`
+	Investments int64  `json:"investmentsPaise" db:"investments"`
+	NetWorth    int64  `json:"netWorthPaise" db:"net_worth"`
+	Owed        *int64 `json:"owedPaise,omitempty" db:"owed"`          // EMI principal still owed
+	CardUsed    *int64 `json:"cardUsedPaise,omitempty" db:"card_used"` // credit used across cards; live rows only
 
 	// The day's own movement.
-	Spent        int64 `bson:"spent" json:"spentPaise"`            // the user's spending, as the dashboard counts it
-	SpentMonth   int64 `bson:"spent_month" json:"spentMonthPaise"` // spending from the 1st to this day
-	SpendTxns    int   `bson:"spend_txns" json:"spendTxns"`
-	Income       int64 `bson:"income" json:"incomePaise"`
-	CardPayments int64 `bson:"card_payments" json:"cardPaymentsPaise"` // paid toward card bills; already inside Spent's purchases
+	Spent        int64 `json:"spentPaise" db:"spent"`            // the user's spending, as the dashboard counts it
+	SpentMonth   int64 `json:"spentMonthPaise" db:"spent_month"` // spending from the 1st to this day
+	SpendTxns    int   `json:"spendTxns" db:"spend_txns"`
+	Income       int64 `json:"incomePaise" db:"income"`
+	CardPayments int64 `json:"cardPaymentsPaise" db:"card_payments"` // paid toward card bills; already inside Spent's purchases
 
-	Valuation string    `bson:"valuation" json:"valuation"`
-	Source    string    `bson:"source" json:"source"`
-	UpdatedAt time.Time `bson:"updated_at" json:"updatedAt"`
+	Valuation string    `json:"valuation" db:"valuation"`
+	Source    string    `json:"source" db:"source"`
+	UpdatedAt time.Time `json:"updatedAt" db:"updated_at"`
 }
 
 // Seal fills the totals that follow from the parts. Call after setting Accounts and the three holdings.

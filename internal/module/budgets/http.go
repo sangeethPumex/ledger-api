@@ -2,11 +2,10 @@ package budgets
 
 import (
 	"errors"
+	"ledger-backend/internal/db"
 	"log"
 	"net/http"
 	"time"
-
-	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"ledger-backend/internal/httpx"
 )
@@ -44,7 +43,11 @@ func (c *Controller) Set(w http.ResponseWriter, r *http.Request) {
 		httpx.Err(w, 400, "limit must be above zero")
 		return
 	}
-	if err := c.svc.Set(r.Context(), cat, req.LimitPaise); err != nil {
+	switch err := c.svc.Set(r.Context(), cat, req.LimitPaise); {
+	case errors.Is(err, db.ErrNotFound):
+		httpx.Err(w, 404, "category not found")
+		return
+	case err != nil:
 		httpx.Err(w, 500, "could not save budget")
 		return
 	}
@@ -59,7 +62,7 @@ func (c *Controller) Delete(w http.ResponseWriter, r *http.Request) {
 	switch err := c.svc.Delete(r.Context(), cat); {
 	case err == nil:
 		w.WriteHeader(204)
-	case errors.Is(err, mongo.ErrNoDocuments):
+	case errors.Is(err, db.ErrNotFound):
 		httpx.Err(w, 404, "budget not found")
 	default:
 		httpx.Err(w, 500, "could not delete budget")

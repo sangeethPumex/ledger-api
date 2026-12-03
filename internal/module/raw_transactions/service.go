@@ -5,22 +5,22 @@ import (
 	"log"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"ledger-backend/internal/cwlog"
+	"ledger-backend/internal/db"
 )
 
-type Service struct{ col *mongo.Collection }
+type Service struct{ db *db.DB }
 
-func NewService(db *mongo.Database) *Service {
-	return &Service{col: db.Collection(Collection)}
-}
+func NewService(d *db.DB) *Service { return &Service{d} }
+
+const cols = `id, message, received_at, status, coalesce(fail_reason, '') AS fail_reason`
 
 func (s *Service) Get(ctx context.Context, id bson.ObjectID) (*RawTransaction, error) {
-	var rt RawTransaction
-	if err := s.col.FindOne(ctx, bson.M{"_id": id}).Decode(&rt); err != nil {
+	rt, err := db.Get[RawTransaction](ctx, s.db, `SELECT `+cols+` FROM ledger.raw_transactions WHERE user_id = $1 AND id = $2`, s.db.UserID, id)
+	if err != nil {
 		return nil, err
 	}
 	return &rt, nil
@@ -28,71 +28,58 @@ func (s *Service) Get(ctx context.Context, id bson.ObjectID) (*RawTransaction, e
 
 // Messages returns the message text of each id in one query, keyed by id. Ids with no message are left out.
 func (s *Service) Messages(ctx context.Context, ids []bson.ObjectID) (map[bson.ObjectID]string, error) {
-	cur, err := s.col.Find(ctx, bson.M{"_id": bson.M{"$in": ids}}, options.Find().SetProjection(bson.M{"message": 1}))
+	rows, err := s.db.Query(ctx, `SELECT id, message FROM ledger.raw_transactions WHERE user_id = $1 AND id = ANY($2)`, s.db.UserID, ids)
 	if err != nil {
 		return nil, err
 	}
-	var docs []struct {
-		ID      bson.ObjectID `bson:"_id"`
-		Message string        `bson:"message"`
-	}
-	if err := cur.All(ctx, &docs); err != nil {
-		return nil, err
-	}
-	out := make(map[bson.ObjectID]string, len(docs))
-	for _, d := range docs {
-		out[d.ID] = d.Message
-	}
-	return out, nil
+	out := make(map[bson.ObjectID]string, len(ids))
+	var id bson.ObjectID
+	var msg string
+	_, err = pgx.ForEachRow(rows, []any{&id, &msg}, func() error { out[id] = msg; return nil })
+	return out, err
 }
 
 // Pending returns the oldest unparsed message ids, oldest first.
 func (s *Service) Pending(ctx context.Context, limit int64) ([]bson.ObjectID, error) {
-	return s.ids(ctx, bson.M{"status": StatusPending}, limit)
+	return s.ids(ctx, []string{StatusPending}, limit)
 }
 
 // Unparsed is Pending plus the failed ones: everything a manual parse can still act on.
 func (s *Service) Unparsed(ctx context.Context, limit int64) ([]bson.ObjectID, error) {
-	return s.ids(ctx, bson.M{"status": bson.M{"$in": bson.A{StatusPending, StatusFailed}}}, limit)
+	return s.ids(ctx, []string{StatusPending, StatusFailed}, limit)
 }
 
-func (s *Service) ids(ctx context.Context, filter bson.M, limit int64) ([]bson.ObjectID, error) {
-	cur, err := s.col.Find(ctx, filter,
-		options.Find().SetSort(bson.D{{Key: "received_at", Value: 1}}).SetLimit(limit).SetProjection(bson.M{"_id": 1}))
+func (s *Service) ids(ctx context.Context, statuses []string, limit int64) ([]bson.ObjectID, error) {
+	rows, err := s.db.Query(ctx, `SELECT id FROM ledger.raw_transactions WHERE user_id = $1 AND status = ANY($2) ORDER BY received_at LIMIT $3`,
+		s.db.UserID, statuses, limit)
 	if err != nil {
 		return nil, err
 	}
-	var docs []struct {
-		ID bson.ObjectID `bson:"_id"`
-	}
-	if err := cur.All(ctx, &docs); err != nil {
-		return nil, err
-	}
-	ids := make([]bson.ObjectID, len(docs))
-	for i, d := range docs {
-		ids[i] = d.ID
-	}
-	return ids, nil
+	return pgx.CollectRows(rows, pgx.RowTo[bson.ObjectID])
 }
 
-// WatchInserts calls onInsert for every new raw message, via a MongoDB change stream (needs a replica set / Atlas).
-// It reconnects after errors and calls onInsert once per (re)connect, so anything inserted while the stream was down is caught up.
+// WatchInserts calls onInsert once at the start and then whenever a message newer than the last one seen is waiting.
+//
+// ponytail: it polls, because Neon's pooled connections cannot LISTEN. Move to LISTEN/NOTIFY on a direct connection if a
+// half-minute delay ever matters.
 func (s *Service) WatchInserts(ctx context.Context, onInsert func()) {
-	pipe := mongo.Pipeline{{{Key: "$match", Value: bson.M{"operationType": "insert"}}}}
-	for ctx.Err() == nil {
-		cs, err := s.col.Watch(ctx, pipe)
-		if err != nil {
-			log.Printf("raw watch: %v", err)
-			time.Sleep(10 * time.Second)
-			continue
+	var seen time.Time
+	onInsert()
+	for t := time.NewTicker(30 * time.Second); ; {
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
 		}
-		onInsert()
-		for cs.Next(ctx) {
+		var newest *time.Time
+		if err := s.db.QueryRow(ctx, `SELECT max(received_at) FROM ledger.raw_transactions WHERE user_id = $1 AND status = $2`,
+			s.db.UserID, StatusPending).Scan(&newest); err != nil {
+			log.Printf("raw watch: %v", err)
+		} else if newest != nil && newest.After(seen) {
+			seen = *newest
 			onInsert()
 		}
-		log.Printf("raw watch ended: %v", cs.Err())
-		cs.Close(context.Background())
-		time.Sleep(5 * time.Second)
 	}
 }
 
@@ -103,12 +90,13 @@ const KeepFor = 5 * 24 * time.Hour
 func (s *Service) Sweep(ctx context.Context, interval time.Duration) {
 	for {
 		done := cwlog.Job(ctx, "raw-sweep")
-		r, err := s.col.DeleteMany(ctx, bson.M{"received_at": bson.M{"$lt": time.Now().Add(-KeepFor)}, "status": bson.M{"$nin": bson.A{StatusPending, StatusFailed}}})
+		r, err := s.db.Exec(ctx, `DELETE FROM ledger.raw_transactions WHERE user_id = $1 AND received_at < $2 AND status NOT IN ($3, $4)`,
+			s.db.UserID, time.Now().Add(-KeepFor), StatusPending, StatusFailed)
 		done(err)
 		if err != nil {
 			log.Printf("raw sweep: %v", err)
-		} else if r.DeletedCount > 0 {
-			log.Printf("raw sweep: removed %d messages", r.DeletedCount)
+		} else if r.RowsAffected() > 0 {
+			log.Printf("raw sweep: removed %d messages", r.RowsAffected())
 		}
 		select {
 		case <-ctx.Done():
@@ -118,39 +106,35 @@ func (s *Service) Sweep(ctx context.Context, interval time.Duration) {
 	}
 }
 
+// QueueParsed adds to b the insert of a stand-in message for a transaction that did not come from an SMS (typed or imported).
+// It is stored as already parsed, so nothing sends it to the model; an id already there is left alone.
+func QueueParsed(b *pgx.Batch, userID int64, id bson.ObjectID, message string, receivedAt time.Time) *pgx.QueuedQuery {
+	return b.Queue(`INSERT INTO ledger.raw_transactions (id, user_id, message, received_at, status) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING`,
+		id, userID, message, receivedAt, StatusParsed)
+}
+
 // Delete removes one message; a missing one is fine.
 func (s *Service) Delete(ctx context.Context, id bson.ObjectID) error {
-	_, err := s.col.DeleteOne(ctx, bson.M{"_id": id})
+	_, err := s.db.Exec(ctx, `DELETE FROM ledger.raw_transactions WHERE user_id = $1 AND id = $2`, s.db.UserID, id)
 	return err
 }
 
 // RetryFailed puts every failed message back in the queue; called once at startup.
 func (s *Service) RetryFailed(ctx context.Context) (int64, error) {
-	r, err := s.col.UpdateMany(ctx, bson.M{"status": StatusFailed},
-		bson.M{"$set": bson.M{"status": StatusPending}, "$unset": bson.M{"fail_reason": ""}})
-	if err != nil {
-		return 0, err
-	}
-	return r.ModifiedCount, nil
+	r, err := s.db.Exec(ctx, `UPDATE ledger.raw_transactions SET status = $3, fail_reason = NULL WHERE user_id = $1 AND status = $2`,
+		s.db.UserID, StatusFailed, StatusPending)
+	return r.RowsAffected(), err
 }
 
 // RetryTransient requeues messages that failed for a reason a retry can fix (LLM or DB hiccup), not bad extractions.
 func (s *Service) RetryTransient(ctx context.Context) (int64, error) {
-	r, err := s.col.UpdateMany(ctx, bson.M{"status": StatusFailed, "fail_reason": bson.M{"$in": bson.A{"llm_error", "db_error"}}},
-		bson.M{"$set": bson.M{"status": StatusPending}, "$unset": bson.M{"fail_reason": ""}})
-	if err != nil {
-		return 0, err
-	}
-	return r.ModifiedCount, nil
+	r, err := s.db.Exec(ctx, `UPDATE ledger.raw_transactions SET status = $3, fail_reason = NULL
+		WHERE user_id = $1 AND status = $2 AND fail_reason IN ('llm_error', 'db_error')`, s.db.UserID, StatusFailed, StatusPending)
+	return r.RowsAffected(), err
 }
 
 func (s *Service) SetStatus(ctx context.Context, id bson.ObjectID, status, reason string) error {
-	upd := bson.M{"$set": bson.M{"status": status}}
-	if reason != "" {
-		upd["$set"] = bson.M{"status": status, "fail_reason": reason}
-	} else {
-		upd["$unset"] = bson.M{"fail_reason": ""}
-	}
-	_, err := s.col.UpdateByID(ctx, id, upd)
+	_, err := s.db.Exec(ctx, `UPDATE ledger.raw_transactions SET status = $3, fail_reason = nullif($4, '') WHERE user_id = $1 AND id = $2`,
+		s.db.UserID, id, status, reason)
 	return err
 }

@@ -6,82 +6,57 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"ledger-backend/internal/db"
 )
 
-type Service struct {
-	col *mongo.Collection
-	txs *mongo.Collection // read for balances, link on create; owned by the transactions module
-	// read for the account page's linked SIPs; owned by the funds module
-	funds, fundSettings *mongo.Collection
+type Service struct{ db *db.DB }
+
+func NewService(ctx context.Context, d *db.DB) (*Service, error) {
+	s := &Service{d}
+	s.normalizeBanks(ctx)
+	if err := s.linkOrphans(ctx); err != nil {
+		log.Printf("link orphans: %v", err)
+	}
+	return s, nil
 }
 
-func NewService(ctx context.Context, db *mongo.Database) (*Service, error) {
-	col := db.Collection(Collection)
-	_, err := col.Indexes().CreateOne(ctx, mongo.IndexModel{
-		Keys: bson.D{{Key: "bank", Value: 1}, {Key: "last4", Value: 1}}, Options: options.Index().SetUnique(true),
-	})
-	if err == nil {
-		normalizeBanks(ctx, col)
-	}
-	s := &Service{col: col, txs: db.Collection("transactions"), funds: db.Collection("funds"), fundSettings: db.Collection("fund_settings")}
-	if err == nil {
-		s.linkOrphans(ctx)
-	}
-	return s, err
-}
-
-// linkOrphans links transactions that no account or card claimed to the account whose last4 they carry, e.g. after the number was corrected.
-// Safe to repeat.
-func (s *Service) linkOrphans(ctx context.Context) {
-	cur, err := s.col.Find(ctx, bson.D{}, options.Find().SetProjection(bson.M{"last4": 1}))
-	if err != nil {
-		log.Printf("link orphans: %v", err)
-		return
-	}
-	var all []Account
-	if err := cur.All(ctx, &all); err != nil {
-		log.Printf("link orphans: %v", err)
-		return
-	}
-	n := map[string]int{}
-	for _, a := range all {
-		n[a.Last4]++
-	}
-	for _, a := range all {
-		if a.Last4 == "" || n[a.Last4] > 1 { // a number shared by two banks cannot be told apart here
-			continue
-		}
-		if _, err := s.txs.UpdateMany(ctx,
-			bson.M{"account_last4": a.Last4, "account_id": bson.M{"$exists": false}, "card_id": bson.M{"$exists": false}},
-			bson.M{"$set": bson.M{"account_id": a.ID}}); err != nil {
-			log.Printf("link orphans %s: %v", a.Last4, err)
-		}
-	}
+// linkOrphans links transactions that no account or card claimed to the account whose last4 they carry, e.g. after the number was
+// corrected. A number shared by two banks cannot be told apart here. Safe to repeat.
+func (s *Service) linkOrphans(ctx context.Context) error {
+	_, err := s.db.Exec(ctx, `UPDATE ledger.transactions t SET account_id = a.id
+		FROM (SELECT last4, min(id) AS id FROM ledger.accounts WHERE user_id = $1 AND last4 <> '' GROUP BY last4 HAVING count(*) = 1) a
+		WHERE t.user_id = $1 AND t.account_id IS NULL AND t.card_id IS NULL AND t.account_last4 = a.last4`, s.db.UserID)
+	return err
 }
 
 // normalizeBanks strips a "••1234" slug from banks saved with one. Safe to repeat. An account whose clean name would
 // collide with another account on bank and last4 is left alone and logged.
-func normalizeBanks(ctx context.Context, col *mongo.Collection) {
-	cur, err := col.Find(ctx, bson.D{})
+func (s *Service) normalizeBanks(ctx context.Context) {
+	all, err := s.Raw(ctx)
 	if err != nil {
-		log.Printf("normalize banks: %v", err)
-		return
-	}
-	var all []Account
-	if err := cur.All(ctx, &all); err != nil {
 		log.Printf("normalize banks: %v", err)
 		return
 	}
 	for _, a := range all {
 		if c := CleanBank(a.Bank); c != a.Bank {
-			if _, err := col.UpdateByID(ctx, a.ID, bson.M{"$set": bson.M{"bank": c}}); err != nil {
+			if err := s.db.One(ctx, `UPDATE ledger.accounts SET bank = $3 WHERE user_id = $1 AND id = $2`, s.db.UserID, a.ID, c); err != nil {
 				log.Printf("normalize bank %q: %v", a.Bank, err)
 			}
 		}
 	}
+}
+
+// claim links transactions parsed before an account had this number.
+func claim(ctx context.Context, tx pgx.Tx, userID int64, id bson.ObjectID, last4 string) error {
+	if last4 == "" {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `UPDATE ledger.transactions SET account_id = $2 WHERE user_id = $1 AND account_last4 = $3 AND account_id IS NULL AND card_id IS NULL`,
+		userID, id, last4)
+	return err
 }
 
 func (s *Service) Create(ctx context.Context, a Account) (*Account, error) {
@@ -90,14 +65,17 @@ func (s *Service) Create(ctx context.Context, a Account) (*Account, error) {
 	if a.OpeningAt.IsZero() {
 		a.OpeningAt = a.CreatedAt
 	}
-	if _, err := s.col.InsertOne(ctx, a); err != nil {
+	err := s.db.Tx(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `INSERT INTO ledger.accounts (user_id, id, name, bank, last4, opening_balance_paise, opening_at, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, s.db.UserID, a.ID, a.Name, a.Bank, a.Last4, a.OpeningBalancePaise, a.OpeningAt, a.CreatedAt); err != nil {
+			return err
+		}
+		return claim(ctx, tx, s.db.UserID, a.ID, a.Last4)
+	})
+	if err != nil {
 		return nil, err
 	}
-	// Link transactions that were parsed before this account existed.
-	_, err := s.txs.UpdateMany(ctx,
-		bson.M{"account_last4": a.Last4, "account_id": bson.M{"$exists": false}, "card_id": bson.M{"$exists": false}},
-		bson.M{"$set": bson.M{"account_id": a.ID}})
-	return &a, err
+	return &a, nil
 }
 
 // Patch holds the fields an account update may change; nil means leave as is.
@@ -110,45 +88,40 @@ type Patch struct {
 // Update changes the given fields. Transactions already link by account id, so renaming the bank or last4 does not move linked ones;
 // a new last4 does pick up transactions that were never linked to any account.
 func (s *Service) Update(ctx context.Context, id bson.ObjectID, p Patch) error {
-	set := bson.M{}
 	if p.Name != nil {
-		set["name"] = strings.TrimSpace(*p.Name)
+		n := strings.TrimSpace(*p.Name)
+		p.Name = &n
 	}
 	if p.Bank != nil {
-		set["bank"] = CleanBank(*p.Bank)
+		b := CleanBank(*p.Bank)
+		p.Bank = &b
 	}
-	if p.Last4 != nil {
-		set["last4"] = *p.Last4
-	}
-	if p.OpeningBalancePaise != nil {
-		set["opening_balance_paise"] = *p.OpeningBalancePaise
-	}
-	if p.OpeningAt != nil {
-		set["opening_at"] = *p.OpeningAt
-	}
-	r, err := s.col.UpdateByID(ctx, id, bson.M{"$set": set})
-	if err == nil && r.MatchedCount == 0 {
-		return mongo.ErrNoDocuments
-	}
-	if err == nil && p.Last4 != nil && *p.Last4 != "" { // SMS parsed before this number was set had no account to link to
-		_, err = s.txs.UpdateMany(ctx,
-			bson.M{"account_last4": *p.Last4, "account_id": bson.M{"$exists": false}, "card_id": bson.M{"$exists": false}},
-			bson.M{"$set": bson.M{"account_id": id}})
-	}
-	return err
+	return s.db.Tx(ctx, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE ledger.accounts SET name = coalesce($3, name), bank = coalesce($4, bank), last4 = coalesce($5, last4),
+			opening_balance_paise = coalesce($6, opening_balance_paise), opening_at = coalesce($7, opening_at) WHERE user_id = $1 AND id = $2`,
+			s.db.UserID, id, p.Name, p.Bank, p.Last4, p.OpeningBalancePaise, p.OpeningAt)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return db.ErrNotFound
+		}
+		if p.Last4 == nil {
+			return nil
+		}
+		return claim(ctx, tx, s.db.UserID, id, *p.Last4)
+	})
 }
+
+const cols = `id, name, bank, last4, opening_balance_paise, opening_at, created_at`
 
 // Match finds the account an SMS refers to: by last4, narrowed by bank name if several share it.
 func (s *Service) Match(ctx context.Context, bank, last4 string) (*Account, error) {
 	if last4 == "" {
 		return nil, nil
 	}
-	cur, err := s.col.Find(ctx, bson.M{"last4": last4})
+	all, err := db.All[Account](ctx, s.db, `SELECT `+cols+` FROM ledger.accounts WHERE user_id = $1 AND last4 = $2`, s.db.UserID, last4)
 	if err != nil {
-		return nil, err
-	}
-	var all []Account
-	if err := cur.All(ctx, &all); err != nil {
 		return nil, err
 	}
 	if len(all) == 1 {
@@ -164,56 +137,17 @@ func (s *Service) Match(ctx context.Context, bank, last4 string) (*Account, erro
 
 // Raw lists the accounts without balances, by name.
 func (s *Service) Raw(ctx context.Context) ([]Account, error) {
-	cur, err := s.col.Find(ctx, bson.D{}, options.Find().SetSort(bson.D{{Key: "name", Value: 1}}))
-	if err != nil {
-		return nil, err
-	}
-	var accs []Account
-	return accs, cur.All(ctx, &accs)
+	return db.All[Account](ctx, s.db, `SELECT `+cols+` FROM ledger.accounts WHERE user_id = $1 ORDER BY name`, s.db.UserID)
 }
 
-// SignedExpr is the Mongo expression for what a transaction does to its account: credits add, debits take away. Direction decides the
-// sign; older rows without it fall back to type. Shared by the live balance and the daily snapshots so the two always agree.
-func SignedExpr() bson.M {
-	neg := bson.M{"$multiply": bson.A{"$amount_paise", -1}}
-	return bson.M{"$switch": bson.M{
-		"branches": bson.A{
-			bson.M{"case": bson.M{"$eq": bson.A{"$direction", "credit"}}, "then": "$amount_paise"},
-			bson.M{"case": bson.M{"$eq": bson.A{"$direction", "debit"}}, "then": neg},
-			bson.M{"case": bson.M{"$in": bson.A{"$type", bson.A{"income", "refund"}}}, "then": "$amount_paise"},
-			bson.M{"case": bson.M{"$in": bson.A{"$type", bson.A{"expense", "atm", "emi", "card_bill_payment"}}}, "then": neg},
-		},
-		"default": 0,
-	}}
-}
-
-// List returns accounts with balances: opening balance plus every linked transaction that arrived after it, credits adding and debits taking away.
-// Arrival time (received_at) decides what counts, not the date in the SMS, which has no time of day and would drop same-day transactions.
-// Direction decides the sign; older rows without it fall back to type.
+// List returns accounts with balances: opening balance plus every linked transaction that arrived after it, credits adding and debits
+// taking away (the signed_paise column). Arrival time (received_at) decides what counts, not the date in the SMS, which has no time of
+// day and would drop same-day transactions.
 func (s *Service) List(ctx context.Context) ([]View, error) {
-	accs, err := s.Raw(ctx)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]View, len(accs))
-	for i, a := range accs {
-		out[i] = View{Account: a, BalancePaise: a.OpeningBalancePaise}
-		c, err := s.txs.Aggregate(ctx, mongo.Pipeline{
-			{{Key: "$match", Value: bson.M{"account_id": a.ID, "$expr": bson.M{"$gte": bson.A{bson.M{"$ifNull": bson.A{"$received_at", "$occurred_at"}}, a.OpeningAt}}}}},
-			{{Key: "$group", Value: bson.M{"_id": nil, "net": bson.M{"$sum": SignedExpr()}}}},
-		})
-		if err != nil {
-			return nil, err
-		}
-		var res []struct {
-			Net int64 `bson:"net"`
-		}
-		if err := c.All(ctx, &res); err != nil {
-			return nil, err
-		}
-		if len(res) > 0 {
-			out[i].BalancePaise += res[0].Net
-		}
-	}
-	return out, nil
+	return db.All[View](ctx, s.db, `SELECT a.id, a.name, a.bank, a.last4, a.opening_balance_paise, a.opening_at, a.created_at,
+			a.opening_balance_paise + coalesce(t.net, 0) AS balance_paise
+		FROM ledger.accounts a
+		LEFT JOIN LATERAL (SELECT sum(signed_paise)::bigint AS net FROM ledger.transactions
+			WHERE user_id = a.user_id AND account_id = a.id AND received_at >= a.opening_at) t ON true
+		WHERE a.user_id = $1 ORDER BY a.name`, s.db.UserID)
 }

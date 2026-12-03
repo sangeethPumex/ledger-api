@@ -2,14 +2,14 @@ package transactions
 
 import (
 	"context"
+	"fmt"
+	"github.com/jackc/pgx/v5"
+	"ledger-backend/internal/db"
 	"log"
-	"sort"
 	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"ledger-backend/internal/module/accounts"
 	"ledger-backend/internal/module/cards"
@@ -24,8 +24,7 @@ type Chatter interface {
 }
 
 type Service struct {
-	col        *mongo.Collection
-	rawCol     *mongo.Collection // stand-in raw messages for transactions typed by hand
+	db         *db.DB
 	raw        *raw_transactions.Service
 	vendors    *vendors.Service
 	categories *categories.Service
@@ -38,29 +37,16 @@ type Service struct {
 	OnInsert   func() // runs after a parsed message becomes a transaction; may be nil
 }
 
-func NewService(ctx context.Context, db *mongo.Database, raw *raw_transactions.Service, v *vendors.Service, c *categories.Service, acc *accounts.Service, cd *cards.Service, llm Chatter, model string) (*Service, error) {
-	col := db.Collection(Collection)
-	// Unique raw_id makes parsing idempotent: one transaction per SMS, ever.
-	_, err := col.Indexes().CreateMany(ctx, []mongo.IndexModel{
-		{Keys: bson.D{{Key: "raw_id", Value: 1}}, Options: options.Index().SetUnique(true)},
-		{Keys: bson.D{{Key: "needs_review", Value: 1}, {Key: "occurred_at", Value: -1}}},
-		{Keys: bson.D{{Key: "occurred_at", Value: -1}}},
-		{Keys: bson.D{{Key: "received_at", Value: -1}}},
-		// Budgets, merchant merge and insights read by category / vendor over a time window.
-		{Keys: bson.D{{Key: "category_id", Value: 1}, {Key: "occurred_at", Value: -1}}},
-		{Keys: bson.D{{Key: "vendor_id", Value: 1}, {Key: "occurred_at", Value: -1}}},
-		// Only the few payments someone owes back: the Owed page and its filter skip the rest of the collection.
-		{Keys: bson.D{{Key: "owed_paise", Value: 1}}, Options: options.Index().SetPartialFilterExpression(bson.M{"owed_paise": bson.M{"$gt": 0}})},
-	})
+func NewService(ctx context.Context, d *db.DB, raw *raw_transactions.Service, v *vendors.Service, c *categories.Service, acc *accounts.Service, cd *cards.Service, llm Chatter, model string) (*Service, error) {
+	s := &Service{db: d, raw: raw, vendors: v, categories: c, accounts: acc, cards: cd, llm: llm, model: model}
+	// Bill payments left with neither a category nor a card (their category was deleted) go back under "Credit card payments",
+	// so they show the card picker.
+	cp, err := c.CardPaymentsID(ctx)
 	if err == nil {
-		err = backfillReceivedAt(ctx, db, col)
+		_, err = d.Exec(ctx, `UPDATE ledger.transactions SET category_id = $2
+			WHERE user_id = $1 AND type = 'card_bill_payment' AND direction <> 'credit' AND category_id IS NULL AND paid_card_id IS NULL`, d.UserID, cp)
 	}
-	if err == nil {
-		if cp, cerr := c.CardPaymentsID(ctx); cerr == nil {
-			err = backfillCardPayments(ctx, col, cp)
-		}
-	}
-	return &Service{col: col, rawCol: db.Collection(raw_transactions.Collection), raw: raw, vendors: v, categories: c, accounts: acc, cards: cd, llm: llm, model: model}, err
+	return s, err
 }
 
 // Parse turns one raw message into a transaction. Safe to call repeatedly.
@@ -114,9 +100,11 @@ func (s *Service) Parse(ctx context.Context, rawID bson.ObjectID) error {
 	// The same SMS can arrive twice (a re-sent webhook); one payment must count once. Direction is part of the key because
 	// a move between own accounts sends a debit and a credit SMS with one ref.
 	if e.Ref != "" {
-		if n, err := s.col.CountDocuments(ctx, bson.M{"ref": e.Ref, "direction": e.Direction}); err != nil {
+		var seen bool
+		if err := s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ledger.transactions WHERE user_id = $1 AND ref = $2 AND direction = $3)`,
+			s.db.UserID, e.Ref, e.Direction).Scan(&seen); err != nil {
 			return fail("db_error", err)
-		} else if n > 0 {
+		} else if seen {
 			return s.raw.SetStatus(ctx, rawID, raw_transactions.StatusIgnored, "duplicate")
 		}
 	}
@@ -166,7 +154,9 @@ func (s *Service) Parse(ctx context.Context, rawID bson.ObjectID) error {
 	} else if card != nil {
 		t.CardID = &card.ID
 	}
-	if _, err := s.col.InsertOne(ctx, t); err != nil && !mongo.IsDuplicateKeyError(err) {
+	b := &pgx.Batch{}
+	Queue(b, s.db.UserID, &t)
+	if err := s.db.SendBatch(ctx, b).Close(); err != nil {
 		return fail("db_error", err)
 	}
 	if s.OnInsert != nil {
@@ -185,21 +175,23 @@ func (s *Service) Resync(ctx context.Context) {
 }
 
 func (s *Service) resync(ctx context.Context) error {
-	// Vendors are read once and matched in memory; messages for all review items come in one query; writes go out as one bulk call.
+	// Vendors are read once and matched in memory; messages for all review items come in one query; writes go out as one batch.
 	vs, err := s.vendors.List(ctx)
+	if err != nil || len(vs) == 0 {
+		return err
+	}
+	type waiting struct {
+		ID        bson.ObjectID `db:"id"`
+		RawID     bson.ObjectID `db:"raw_id"`
+		RawVendor string        `db:"raw_vendor"`
+		UPIID     string        `db:"upi_id"`
+	}
+	pending, err := db.All[waiting](ctx, s.db, `SELECT id, raw_id, raw_vendor, upi_id FROM ledger.transactions WHERE user_id = $1 AND needs_review`, s.db.UserID)
 	if err != nil {
 		return err
 	}
-	cur, err := s.col.Find(ctx, bson.M{"needs_review": true})
-	if err != nil {
-		return err
-	}
-	var pending []Transaction
-	if err := cur.All(ctx, &pending); err != nil {
-		return err
-	}
-	var ops []mongo.WriteModel
-	if len(pending) > 0 && len(vs) > 0 {
+	b := &pgx.Batch{}
+	if len(pending) > 0 {
 		ids := make([]bson.ObjectID, len(pending))
 		for i, t := range pending {
 			ids[i] = t.RawID
@@ -209,61 +201,35 @@ func (s *Service) resync(ctx context.Context) error {
 			return err
 		}
 		for _, t := range pending {
-			v := vendors.MatchIn(vs, t.RawVendor, t.RawVendor, t.UPIID, msgs[t.RawID])
-			if v == nil {
-				continue
+			if v := vendors.MatchIn(vs, t.RawVendor, t.RawVendor, t.UPIID, msgs[t.RawID]); v != nil {
+				b.Queue(`UPDATE ledger.transactions SET vendor_id = $3, category_id = coalesce($4, category_id), needs_review = false, review_reason = ''
+					WHERE user_id = $1 AND id = $2`, s.db.UserID, t.ID, v.ID, v.CategoryID)
 			}
-			set := bson.M{"vendor_id": v.ID, "needs_review": false}
-			if v.CategoryID != nil {
-				set["category_id"] = *v.CategoryID
-			}
-			ops = append(ops, mongo.NewUpdateOneModel().SetFilter(bson.M{"_id": t.ID}).SetUpdate(bson.M{"$set": set, "$unset": bson.M{"review_reason": ""}}))
 		}
 	}
-	for _, v := range vs {
-		if v.CategoryID == nil {
-			continue
-		}
-		ops = append(ops, mongo.NewUpdateManyModel().
-			SetFilter(bson.M{"vendor_id": v.ID, "category_set": bson.M{"$ne": true}, "category_id": bson.M{"$ne": *v.CategoryID}}). // skip rows already right
-			SetUpdate(bson.M{"$set": bson.M{"category_id": *v.CategoryID}}))
-	}
-	if len(ops) == 0 {
-		return nil
-	}
-	_, err = s.col.BulkWrite(ctx, ops, options.BulkWrite().SetOrdered(true))
-	return err
+	// Each vendor's transactions take its category, except where one was picked by hand. Rows already right are left alone.
+	b.Queue(`UPDATE ledger.transactions t SET category_id = v.category_id FROM ledger.vendors v
+		WHERE t.user_id = $1 AND v.user_id = $1 AND t.vendor_id = v.id AND v.category_id IS NOT NULL
+		  AND NOT t.category_set AND t.category_id IS DISTINCT FROM v.category_id`, s.db.UserID)
+	return s.db.SendBatch(ctx, b).Close()
 }
 
 func (s *Service) List(ctx context.Context, f Filter) ([]Transaction, error) {
-	sort := f.Sort
-	if len(sort) == 0 {
-		sort = bson.D{{Key: "received_at", Value: -1}, {Key: "occurred_at", Value: -1}, {Key: "_id", Value: -1}}
+	where, args := f.Where(s.db.UserID)
+	q := `SELECT ` + Columns + ` FROM ledger.transactions t WHERE ` + where + ` ORDER BY ` + f.order()
+	if f.Limit > 0 {
+		q += fmt.Sprintf(` LIMIT %d`, f.Limit)
 	}
-	cur, err := s.col.Find(ctx, f.Query(), options.Find().SetSort(sort).SetLimit(f.Limit).SetSkip(f.Skip))
-	if err != nil {
-		return nil, err
+	if f.Skip > 0 {
+		q += fmt.Sprintf(` OFFSET %d`, f.Skip)
 	}
-	out := []Transaction{}
-	return out, cur.All(ctx, &out)
+	return db.All[Transaction](ctx, s.db, q, args...)
 }
 
 // Page is one page of the list plus the number of transactions matching the filter, so the UI can show "page 2 of 9".
-// The count runs while the rows load.
-func (s *Service) Page(ctx context.Context, f Filter, page int64) (items []Transaction, total int64, err error) {
-	f.Skip = (page - 1) * f.Limit
-	var cerr error
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		total, cerr = s.col.CountDocuments(ctx, f.Query())
-	}()
-	items, err = s.List(ctx, f)
-	<-done
-	if err == nil {
-		err = cerr
-	}
-	return items, total, err
+func (s *Service) Page(ctx context.Context, f Filter, page int64) ([]Transaction, int64, error) {
+	where, args := f.Where(s.db.UserID)
+	return db.Page[Transaction](ctx, s.db, Columns, `ledger.transactions t WHERE `+where, f.order(), (page-1)*f.Limit, f.Limit, args...)
 }
 
 // ParsePending parses every message ledger-api has stored as pending.
@@ -304,69 +270,48 @@ type Summary struct {
 	Daily       []DayTotal      `json:"daily"`       // spend per day, last 30 days, oldest first
 }
 
-// Summary computes dashboard totals in IST over all transactions, not just a page of them.
+// Summary computes dashboard totals in IST over all transactions, not just a page of them. One round trip.
 func (s *Service) Summary(ctx context.Context) (*Summary, error) {
 	now := time.Now().In(ist)
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, ist)
 	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, ist)
-	since := today.AddDate(0, 0, -29)
-	if monthStart.Before(since) {
-		since = monthStart
-	}
-	cur, err := s.col.Find(ctx, bson.M{"occurred_at": bson.M{"$gte": since.UTC()}})
-	if err != nil {
-		return nil, err
-	}
-	var ts []Transaction
-	if err := cur.All(ctx, &ts); err != nil {
-		return nil, err
-	}
-	review, err := s.col.CountDocuments(ctx, bson.M{"needs_review": true})
-	if err != nil {
-		return nil, err
-	}
 
-	out := &Summary{ReviewCount: review, ByCategory: []CategoryTotal{}, Daily: make([]DayTotal, 30)}
+	out := &Summary{ByCategory: []CategoryTotal{}, Daily: make([]DayTotal, 30)}
 	idx := map[string]int{}
 	for i := range out.Daily {
 		d := today.AddDate(0, 0, i-29).Format("2006-01-02")
 		out.Daily[i].Date, idx[d] = d, i
 	}
-	cats := map[bson.ObjectID]int64{}
-	var uncategorised int64
-	for _, t := range ts {
-		at := t.OccurredAt.In(ist)
-		spend := (t.Type == "expense" || t.Type == "atm" || t.Type == "emi") && t.Direction != "credit"
-		amt := t.AmountPaise - t.OwedPaise // the part a friend owes back is not the user's spend
-		if i, ok := idx[at.Format("2006-01-02")]; ok && spend {
-			out.Daily[i].Paise += amt
-		}
-		if at.Before(monthStart) {
-			continue
-		}
-		if t.Type == "income" {
-			out.IncomePaise += t.AmountPaise
-		}
-		if spend {
-			out.SpentPaise += amt
-			if len(t.Splits) > 0 {
-				for _, sp := range t.Splits {
-					cats[sp.CategoryID] += sp.Paise
-				}
-			} else if t.CategoryID != nil {
-				cats[*t.CategoryID] += amt
-			} else {
-				uncategorised += amt
+	b := &pgx.Batch{}
+	b.Queue(`SELECT (SELECT count(*) FROM ledger.transactions WHERE user_id = $1 AND needs_review),
+			(SELECT coalesce(sum(amount_paise), 0)::bigint FROM ledger.transactions WHERE user_id = $1 AND type = 'income' AND occurred_at >= $2)`,
+		s.db.UserID, monthStart).QueryRow(func(r pgx.Row) error { return r.Scan(&out.ReviewCount, &out.IncomePaise) })
+	b.Queue(`SELECT category_id, sum(paise)::bigint FROM ledger.spend_parts WHERE user_id = $1 AND occurred_at >= $2
+			GROUP BY category_id ORDER BY 2 DESC`, s.db.UserID, monthStart).Query(func(rows pgx.Rows) error {
+		var id *bson.ObjectID
+		var paise int64
+		_, err := pgx.ForEachRow(rows, []any{&id, &paise}, func() error {
+			out.ByCategory = append(out.ByCategory, CategoryTotal{CategoryID: id, Paise: paise})
+			out.SpentPaise += paise
+			id = nil // a fresh pointer for the next row
+			return nil
+		})
+		return err
+	})
+	b.Queue(`SELECT to_char(occurred_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), sum(paise)::bigint FROM ledger.spend
+			WHERE user_id = $1 AND occurred_at >= $2 GROUP BY 1`, s.db.UserID, today.AddDate(0, 0, -29)).Query(func(rows pgx.Rows) error {
+		var day string
+		var paise int64
+		_, err := pgx.ForEachRow(rows, []any{&day, &paise}, func() error {
+			if i, ok := idx[day]; ok {
+				out.Daily[i].Paise = paise
 			}
-		}
+			return nil
+		})
+		return err
+	})
+	if err := s.db.SendBatch(ctx, b).Close(); err != nil {
+		return nil, err
 	}
-	for id, p := range cats {
-		id := id
-		out.ByCategory = append(out.ByCategory, CategoryTotal{CategoryID: &id, Paise: p})
-	}
-	if uncategorised > 0 {
-		out.ByCategory = append(out.ByCategory, CategoryTotal{Paise: uncategorised})
-	}
-	sort.Slice(out.ByCategory, func(i, j int) bool { return out.ByCategory[i].Paise > out.ByCategory[j].Paise })
 	return out, nil
 }

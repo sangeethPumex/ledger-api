@@ -2,53 +2,51 @@ package insights
 
 import (
 	"context"
-	"os"
+	"ledger-backend/internal/db/dbtest"
 	"testing"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"ledger-backend/internal/ist"
 )
 
-// Needs a real MongoDB, e.g. MONGODB_TEST_URI=mongodb://localhost:27017. Skipped otherwise.
+// Needs DATABASE_TEST_URL.
 func TestOverview(t *testing.T) {
-	uri := os.Getenv("MONGODB_TEST_URI")
-	if uri == "" {
-		t.Skip("MONGODB_TEST_URI not set")
-	}
-	ctx := context.Background()
-	client, err := mongo.Connect(options.Client().ApplyURI(uri))
-	if err != nil {
-		t.Fatal(err)
-	}
-	db := client.Database("catalyst_insights_test")
-	defer db.Drop(ctx)
-
+	d, ctx := dbtest.New(t), context.Background()
 	netflix := bson.NewObjectID()
-	_, _ = db.Collection("vendors").InsertOne(ctx, bson.M{"_id": netflix, "name": "Netflix"})
-	at := time.Date(2026, 10, 29, 12, 0, 0, 0, ist.Loc)
-	var docs []any
-	for _, d := range []int{92, 61, 31, 1} { // monthly, saved vendor
-		docs = append(docs, bson.M{"type": "expense", "direction": "debit", "amount_paise": 64900, "occurred_at": at.AddDate(0, 0, -d).UTC(), "vendor_id": netflix, "raw_vendor": "NETFLIX.COM"})
-	}
-	for _, d := range []int{50, 36, 22, 8} { // small payee, then one big
-		docs = append(docs, bson.M{"type": "expense", "direction": "debit", "amount_paise": 20000, "occurred_at": at.AddDate(0, 0, -d).UTC(), "raw_vendor": "Cafe"})
-	}
-	docs = append(docs,
-		bson.M{"type": "expense", "direction": "debit", "amount_paise": 840000, "occurred_at": at.AddDate(0, 0, -2).UTC(), "raw_vendor": "Cafe"},
-		bson.M{"type": "expense", "direction": "debit", "amount_paise": 900000, "occurred_at": at.AddDate(0, 0, -3).UTC(), "upi_id": "x@upi", "needs_review": true},
-		bson.M{"type": "transfer", "direction": "debit", "amount_paise": 5000000, "occurred_at": at.AddDate(0, 0, -3).UTC(), "raw_vendor": "Self"}, // not spending
-	)
-	if _, err := db.Collection("transactions").InsertMany(ctx, docs); err != nil {
+	if _, err := d.Exec(ctx, `INSERT INTO ledger.vendors (user_id, id, name) VALUES ($1, $2, 'Netflix')`, d.UserID, netflix); err != nil {
 		t.Fatal(err)
 	}
+	at := time.Date(2026, 10, 29, 12, 0, 0, 0, ist.Loc)
+	add := func(typ string, paise int64, daysAgo int, vendor *bson.ObjectID, raw, upi string, review bool) {
+		t.Helper()
+		_, err := d.Exec(ctx, `INSERT INTO ledger.transactions (user_id, id, raw_id, type, direction, amount_paise, occurred_at, received_at, vendor_id, raw_vendor, upi_id, needs_review)
+			VALUES ($1, $2, $3, $4, 'debit', $5, $6, $6, $7, $8, $9, $10)`, d.UserID, bson.NewObjectID(), bson.NewObjectID(), typ, paise, at.AddDate(0, 0, -daysAgo), vendor, raw, upi, review)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, days := range []int{92, 61, 31, 1} { // monthly, saved vendor
+		add("expense", 64900, days, &netflix, "NETFLIX.COM", "", false)
+	}
+	for _, days := range []int{50, 36, 22, 8} { // small payee, then one big
+		add("expense", 20000, days, nil, "Cafe", "", false)
+	}
+	add("expense", 840000, 2, nil, "Cafe", "", false)
+	add("expense", 900000, 3, nil, "", "x@upi", true)
+	add("transfer", 5000000, 3, nil, "Self", "", false) // not spending
+	add("expense", 7000, 400, nil, "Old", "", false)    // a year ago, for the inflation comparison
 
-	o, err := NewService(db).Overview(ctx, at)
+	o, err := NewService(d).Overview(ctx, at)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if o.Pace.MonthPaise == 0 || o.Pace.PrevMonthPaise == 0 || len(o.Movers) != 1 || o.Movers[0].Name != "Uncategorised" {
+		t.Errorf("pace %+v movers %+v", o.Pace, o.Movers)
+	}
+	if len(o.Inflation.Movers) > 1 {
+		t.Errorf("inflation %+v", o.Inflation.Movers)
 	}
 	if len(o.Recurring) != 1 || o.Recurring[0].Name != "Netflix" || o.Recurring[0].Count != 4 || o.MonthlyPaise != 64900 {
 		t.Errorf("recurring = %+v, monthly %d", o.Recurring, o.MonthlyPaise)
@@ -64,7 +62,7 @@ func TestOverview(t *testing.T) {
 	for _, b := range o.Patterns.Weekdays {
 		count += b.Count
 	}
-	if count != 10 { // the transfer is not spending
+	if count != 10 { // the transfer is not spending, and the year-old spend is outside the window
 		t.Errorf("patterns counted %d spends, want 10", count)
 	}
 }

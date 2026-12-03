@@ -14,18 +14,18 @@ import (
 const Collection = "funds"
 
 type Sip struct {
-	Amount float64 `json:"amount" bson:"amount"`
-	Day    int     `json:"day" bson:"day"`
-	Status string  `json:"status,omitempty" bson:"status,omitempty"` // active (or empty) | paused | cancelled
+	Amount float64 `json:"amount" db:"amount"`
+	Day    int     `json:"day" db:"day"`
+	Status string  `json:"status,omitempty" db:"status"` // active (or empty) | paused | cancelled
 	// Changes is every amount change, oldest first, kept by the server so "did it step up this year?" has an answer.
-	Changes []SipChange `json:"-" bson:"changes,omitempty"`
+	Changes []SipChange `json:"-" db:"changes"`
 }
 
 // SipChange is a SIP amount edited from From to To on a YYYY-MM-DD date.
 type SipChange struct {
-	Date string  `bson:"date"`
-	From float64 `bson:"from"`
-	To   float64 `bson:"to"`
+	Date string  `db:"date"`
+	From float64 `db:"from"`
+	To   float64 `db:"to"`
 }
 
 // Carry makes next (the SIP as just edited) inherit prev's change history, adding one entry when the amount moved.
@@ -46,35 +46,35 @@ func (s *Sip) Live() bool { return s != nil && (s.Status == "" || s.Status == "a
 
 // Fund is a holding. Rupees; Code is the mfapi.in scheme code. Units, AvgNav and Invested are typed from the broker app.
 type Fund struct {
-	ID         bson.ObjectID `json:"id" bson:"_id"`
-	Code       int64         `json:"code" bson:"code"`
-	Name       string        `json:"name" bson:"name"`
-	FundHouse  string        `json:"fundHouse,omitempty" bson:"fundHouse,omitempty"`
-	Platform   string        `json:"platform" bson:"platform"`
-	AccountID  string        `json:"accountId,omitempty" bson:"accountId,omitempty"` // bank account the SIP debits
-	Type       string        `json:"type" bson:"type"`                               // Equity | Debt | Metal | Foreign
-	Membership string        `json:"membership" bson:"membership"`                   // Genius | Standalone
-	Units      float64       `json:"units" bson:"units"`
-	AvgNav     float64       `json:"avgNav" bson:"avgNav"`
-	Invested   float64       `json:"invested" bson:"invested"`
-	Nav        *float64      `json:"nav,omitempty" bson:"nav,omitempty"`
-	NavDate    string        `json:"navDate,omitempty" bson:"navDate,omitempty"` // YYYY-MM-DD
-	Sip        *Sip          `json:"sip,omitempty" bson:"sip,omitempty"`
+	ID         bson.ObjectID `json:"id" db:"id"`
+	Code       int64         `json:"code" db:"code"`
+	Name       string        `json:"name" db:"name"`
+	FundHouse  string        `json:"fundHouse,omitempty" db:"fund_house"`
+	Platform   string        `json:"platform" db:"platform"`
+	AccountID  string        `json:"accountId,omitempty" db:"account_id"` // bank account the SIP debits
+	Type       string        `json:"type" db:"type"`                      // Equity | Debt | Metal | Foreign
+	Membership string        `json:"membership" db:"membership"`          // Genius | Standalone
+	Units      float64       `json:"units" db:"units"`
+	AvgNav     float64       `json:"avgNav" db:"avg_nav"`
+	Invested   float64       `json:"invested" db:"invested"`
+	Nav        *float64      `json:"nav,omitempty" db:"nav"`
+	NavDate    string        `json:"navDate,omitempty" db:"nav_date"` // YYYY-MM-DD
+	Sip        *Sip          `json:"sip,omitempty" db:"sip"`
 	// Status is active (or empty) or exited. A Genius fund leaves the basket at a monthly rebalance: it stops counting in totals and
 	// SIPs, and keeps what it was sold for so the realised gain stays visible. JoinedAt and ExitedAt are YYYY-MM-DD.
-	Status   string   `json:"status,omitempty" bson:"status,omitempty"`
-	JoinedAt string   `json:"joinedAt,omitempty" bson:"joinedAt,omitempty"`
-	ExitedAt string   `json:"exitedAt,omitempty" bson:"exitedAt,omitempty"`
-	Proceeds *float64 `json:"proceeds,omitempty" bson:"proceeds,omitempty"` // rupees received on exit
+	Status   string   `json:"status,omitempty" db:"status"`
+	JoinedAt string   `json:"joinedAt,omitempty" db:"joined_on"`
+	ExitedAt string   `json:"exitedAt,omitempty" db:"exited_on"`
+	Proceeds *float64 `json:"proceeds,omitempty" db:"proceeds"` // rupees received on exit
 	// Instalments lists each SIP instalment booked through the app, for XIRR and SIP health. What was held before the first one is
 	// Invested minus their sum, treated as bought on JoinedAt.
-	Instalments []Instalment `json:"-" bson:"instalments,omitempty"`
+	Instalments []Instalment `json:"-" db:"instalments"`
 }
 
 // Instalment is one SIP purchase: rupees on a YYYY-MM-DD date.
 type Instalment struct {
-	Date   string  `bson:"date"`
-	Amount float64 `bson:"amount"`
+	Date   string  `db:"date"`
+	Amount float64 `db:"amount"`
 }
 
 func (f *Fund) Exited() bool { return f.Status == "exited" }
@@ -331,7 +331,7 @@ func AddGeniusSip(fs []*Fund, sip *Sip) bool {
 // GeniusSip is the one SIP for the whole Genius basket, with the bank account it debits.
 type GeniusSip struct {
 	Sip
-	AccountID string `json:"accountId,omitempty" bson:"accountId,omitempty"`
+	AccountID string `json:"accountId,omitempty" db:"account_id"`
 }
 
 // Validate returns a message when the basket SIP is unusable.

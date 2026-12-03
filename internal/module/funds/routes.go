@@ -1,11 +1,10 @@
 package funds
 
 import (
+	"ledger-backend/internal/db"
 	"log"
 	"net/http"
 	"time"
-
-	"go.mongodb.org/mongo-driver/v2/mongo"
 
 	"ledger-backend/internal/httpx"
 )
@@ -15,7 +14,7 @@ type Controller struct{ svc *Service }
 func NewController(svc *Service) *Controller { return &Controller{svc} }
 
 func notFound(w http.ResponseWriter, err error) {
-	if err == mongo.ErrNoDocuments {
+	if err == db.ErrNotFound {
 		httpx.Err(w, 404, "fund not found")
 		return
 	}
@@ -61,6 +60,8 @@ func (c *Controller) Create(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case err == errNotFound:
 		httpx.Err(w, 404, err.Error())
+	case db.IsMissingRef(err):
+		httpx.Err(w, 400, "account not found")
 	case err != nil:
 		httpx.Err(w, 502, err.Error())
 	default:
@@ -86,7 +87,11 @@ func (c *Controller) Update(w http.ResponseWriter, r *http.Request) {
 			httpx.Err(w, 404, err.Error())
 			return
 		}
-		if err != mongo.ErrNoDocuments {
+		if db.IsMissingRef(err) {
+			httpx.Err(w, 400, "account not found")
+			return
+		}
+		if err != db.ErrNotFound {
 			log.Printf("update fund: %v", err)
 			httpx.Err(w, 502, "could not update fund: "+err.Error())
 			return
@@ -174,7 +179,10 @@ func (c *Controller) SetGeniusSip(w http.ResponseWriter, r *http.Request) {
 		httpx.Err(w, 400, msg)
 		return
 	}
-	if err := c.svc.SetGeniusSip(r.Context(), &g); err != nil {
+	if err := c.svc.SetGeniusSip(r.Context(), &g); db.IsMissingRef(err) {
+		httpx.Err(w, 400, "account not found")
+		return
+	} else if err != nil {
 		log.Printf("set genius sip: %v", err)
 		httpx.Err(w, 500, "could not save the Genius SIP")
 		return

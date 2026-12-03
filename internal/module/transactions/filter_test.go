@@ -2,10 +2,9 @@ package transactions
 
 import (
 	"net/url"
+	"strings"
 	"testing"
 	"time"
-
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestParseFilter(t *testing.T) {
@@ -13,35 +12,36 @@ func TestParseFilter(t *testing.T) {
 	if msg != "" || f.Limit != 50 || f.MinPaise != 10050 || !f.Owed {
 		t.Fatalf("%+v %q", f, msg)
 	}
-	q := f.Query()
-	if re := q["$or"]; re == nil || q["type"] != "expense" {
-		t.Errorf("query %v", q)
+	where, args := f.Where(7)
+	if !strings.Contains(where, "raw_vendor ILIKE") || !strings.Contains(where, "type = $") || !strings.Contains(where, "owed_paise > 0") {
+		t.Errorf("where %s", where)
 	}
 	// "to" is inclusive: the range ends at the start of the next IST day.
-	r := q["received_at"].(bson.M)
-	if got := r["$lt"].(time.Time); !got.Equal(time.Date(2026, 10, 31, 18, 30, 0, 0, time.UTC)) {
-		t.Errorf("31 Oct must be included, range ends %v", got)
+	if got := args[len(args)-2].(time.Time); !got.Equal(time.Date(2026, 10, 31, 18, 30, 0, 0, time.UTC)) {
+		t.Errorf("31 Oct must be included, range ends %v (%s)", got, where)
 	}
 	for _, bad := range []url.Values{{"type": {"nope"}}, {"direction": {"sideways"}}, {"from": {"yesterday"}}, {"min": {"-1"}}, {"limit": {"0"}}, {"category_id": {"x"}}} {
 		if _, msg := ParseFilter(bad); msg == "" {
 			t.Errorf("accepted %v", bad)
 		}
 	}
-	if q, _ := ParseFilter(url.Values{}); len(q.Query()) != 0 {
-		t.Errorf("empty filter should match everything: %v", q.Query())
+	if f, _ := ParseFilter(url.Values{}); first(f.Where(7)) != "user_id = $1" {
+		t.Errorf("empty filter should match all of the user's rows: %s", first(f.Where(7)))
 	}
 }
+
+func first(s string, _ []any) string { return s }
 
 func TestParseFilterStatus(t *testing.T) {
 	f, msg := ParseFilter(url.Values{"status": {"attention"}, "q": {"x"}})
 	if msg != "" {
 		t.Fatal(msg)
 	}
-	q := f.Query()
-	if q["$and"] == nil || q["$or"] == nil { // the status OR must not overwrite the search OR
-		t.Errorf("both ORs expected: %v", q)
+	// the status OR must stay bracketed beside the search OR
+	if w := first(f.Where(7)); !strings.Contains(w, "(needs_review OR category_id IS NULL)") || !strings.Contains(w, "(raw_vendor ILIKE") {
+		t.Errorf("both ORs expected: %s", w)
 	}
-	if f, _ := ParseFilter(url.Values{"status": {"uncategorised"}}); f.Query()["category_id"] == nil {
+	if f, _ := ParseFilter(url.Values{"status": {"uncategorised"}}); !strings.Contains(first(f.Where(7)), "category_id IS NULL") {
 		t.Error("uncategorised must test for a missing category")
 	}
 	if _, msg := ParseFilter(url.Values{"status": {"new"}}); msg == "" {

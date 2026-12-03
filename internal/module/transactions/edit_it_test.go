@@ -3,13 +3,12 @@ package transactions
 import (
 	"context"
 	"errors"
-	"os"
+	"ledger-backend/internal/db"
+	"ledger-backend/internal/db/dbtest"
 	"testing"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"ledger-backend/internal/module/accounts"
 	"ledger-backend/internal/module/cards"
@@ -18,39 +17,16 @@ import (
 	"ledger-backend/internal/module/vendors"
 )
 
-// Edits through the real service: source and vendor lookups, and what ends up stored. Needs a real MongoDB, e.g.
-// MONGODB_TEST_URI=mongodb://localhost:27017. Skipped otherwise.
+// Edits through the real service: source and vendor lookups, and what ends up stored. Needs DATABASE_TEST_URL.
 func TestEditEndToEnd(t *testing.T) {
-	uri := os.Getenv("MONGODB_TEST_URI")
-	if uri == "" {
-		t.Skip("MONGODB_TEST_URI not set")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	client, err := mongo.Connect(options.Client().ApplyURI(uri))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Disconnect(ctx)
-	db := client.Database("txn_edit_it_" + bson.NewObjectID().Hex())
-	defer db.Drop(ctx)
-
+	s, cat, ven, acc := newTestService(t)
+	ctx := context.Background()
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	cat, err := categories.NewService(ctx, db)
-	must(err)
-	ven, err := vendors.NewService(ctx, db)
-	must(err)
-	acc, err := accounts.NewService(ctx, db)
-	must(err)
-	crd, err := cards.NewService(ctx, db)
-	must(err)
-	s, err := NewService(ctx, db, raw_transactions.NewService(db), ven, cat, acc, crd, nil, "test")
-	must(err)
 
 	food, err := cat.Create(ctx, "Food", "")
 	must(err)
@@ -65,8 +41,8 @@ func TestEditEndToEnd(t *testing.T) {
 	must(err)
 	get := func() Transaction {
 		t.Helper()
-		var got Transaction
-		must(s.col.FindOne(ctx, bson.M{"_id": made.ID}).Decode(&got))
+		got, err := s.Get(ctx, made.ID)
+		must(err)
 		return got
 	}
 	when := time.Now().Add(-24 * time.Hour).UTC().Truncate(time.Second)
@@ -120,9 +96,8 @@ func TestEditEndToEnd(t *testing.T) {
 	}
 
 	// A new payee: a known vendor settles the review and gives its category; an unknown one is kept as text.
-	if err := s.col.FindOneAndUpdate(ctx, bson.M{"_id": made.ID}, bson.M{"$set": bson.M{"needs_review": true, "review_reason": "unknown_vendor"}, "$unset": bson.M{"category_id": "", "vendor_id": ""}}).Err(); err != nil {
-		t.Fatal(err)
-	}
+	must(s.db.One(ctx, `UPDATE ledger.transactions SET needs_review = true, review_reason = 'unknown_vendor', category_id = NULL, vendor_id = NULL
+		WHERE user_id = $1 AND id = $2`, s.db.UserID, made.ID))
 	e = same()
 	name := "zomato"
 	e.Vendor = &name
@@ -170,9 +145,29 @@ func TestEditEndToEnd(t *testing.T) {
 	if err := s.Patch(ctx, made.ID, Patch{Edit: &e, CategoryID: ptr(food.ID.Hex())}); err == nil {
 		t.Fatal("edit plus category should be refused")
 	}
-	if err := s.Patch(ctx, bson.NewObjectID(), Patch{Edit: &e}); !errors.Is(err, mongo.ErrNoDocuments) {
+	if err := s.Patch(ctx, bson.NewObjectID(), Patch{Edit: &e}); !errors.Is(err, db.ErrNotFound) {
 		t.Fatalf("missing transaction: %v", err)
 	}
+}
+
+// newTestService wires the real services over a fresh user in the test database.
+func newTestService(t *testing.T) (*Service, *categories.Service, *vendors.Service, *accounts.Service) {
+	t.Helper()
+	d, ctx := dbtest.New(t), context.Background()
+	cat, err := categories.NewService(ctx, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc, err := accounts.NewService(ctx, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ven := vendors.NewService(d)
+	s, err := NewService(ctx, d, raw_transactions.NewService(d), ven, cat, acc, cards.NewService(d), nil, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, cat, ven, acc
 }
 
 func ptr[T any](v T) *T { return &v }

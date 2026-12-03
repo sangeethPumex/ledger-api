@@ -2,13 +2,12 @@ package copilot
 
 import (
 	"context"
-	"os"
+	"ledger-backend/internal/db"
+	"ledger-backend/internal/db/dbtest"
 	"testing"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"ledger-backend/internal/ist"
 	"ledger-backend/internal/module/accounts"
@@ -25,59 +24,45 @@ import (
 	"ledger-backend/internal/module/stocks"
 )
 
-// Runs every real pipeline end to end. Needs a real MongoDB, e.g. MONGODB_TEST_URI=mongodb://localhost:27017. Skipped otherwise.
+// Runs every query end to end. Needs DATABASE_TEST_URL.
 func TestServiceEndToEnd(t *testing.T) {
-	uri := os.Getenv("MONGODB_TEST_URI")
-	if uri == "" {
-		t.Skip("MONGODB_TEST_URI not set")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	d := dbtest.New(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	client, err := mongo.Connect(options.Client().ApplyURI(uri))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Disconnect(ctx)
-	db := client.Database("copilot_it_" + bson.NewObjectID().Hex())
-	defer db.Drop(ctx)
-
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	acc, err := accounts.NewService(ctx, db)
+	acc, err := accounts.NewService(ctx, d)
 	must(err)
-	crd, err := cards.NewService(ctx, db)
+	cat, err := categories.NewService(ctx, d)
 	must(err)
-	emi, err := emis.NewService(ctx, db)
-	must(err)
-	fnd, err := funds.NewService(ctx, db)
-	must(err)
-	bud, err := budgets.NewService(ctx, db)
-	must(err)
-	cat, err := categories.NewService(ctx, db)
-	must(err)
-	prof := profile.NewService(db)
-	st := stocks.NewService(db, stocks.NewYahoo("http://127.0.0.1:1"))
-	snap, err := snapshots.NewService(ctx, db, acc, crd, emi, fnd, st, prof)
-	must(err)
-	s, err := NewService(ctx, db, acc, crd, prof, emi, fnd, mandates.NewService(db), bud, cat, insights.NewService(db), snap, brainjogger.NewService(db))
-	must(err)
+	crd, emi, fnd := cards.NewService(d), emis.NewService(d), funds.NewService(d)
+	prof := profile.NewService(d)
+	snap := snapshots.NewService(d, acc, crd, emi, fnd, stocks.NewService(d, stocks.NewYahoo("http://127.0.0.1:1")), prof)
+	s := NewService(d, acc, crd, prof, emi, fnd, mandates.NewService(d), budgets.NewService(d), cat, insights.NewService(d), snap, brainjogger.NewService(d))
+	nudges := func() (n int64) {
+		t.Helper()
+		must(d.QueryRow(ctx, `SELECT count(*) FROM ledger.nudges WHERE user_id = $1`, d.UserID).Scan(&n))
+		return
+	}
 
 	// 10 am IST, inside the hours nudges may go out.
 	now := time.Date(2026, 11, 2, 10, 0, 0, 0, ist.Loc)
 	vendor := bson.NewObjectID()
-	_, err = db.Collection("vendors").InsertOne(ctx, bson.M{"_id": vendor, "name": "Swiggy"})
+	_, err = d.Exec(ctx, `INSERT INTO ledger.vendors (user_id, id, name) VALUES ($1, $2, 'Swiggy')`, d.UserID, vendor)
 	must(err)
 	// Three orders this week, the largest today, with part of it owed back by a friend.
-	var docs []any
 	for i, paise := range []int64{50_000, 60_000, 900_000} {
-		docs = append(docs, bson.M{"raw_id": bson.NewObjectID(), "type": "expense", "direction": "debit", "amount_paise": paise, "vendor_id": vendor, "occurred_at": now.Add(time.Duration(i-2) * time.Minute).UTC(), "owed_paise": int64(1000)})
+		raw := bson.NewObjectID()
+		_, err = d.Exec(ctx, `INSERT INTO ledger.raw_transactions (id, user_id, message) VALUES ($1, $2, 'x')`, raw, d.UserID)
+		must(err)
+		_, err = d.Exec(ctx, `INSERT INTO ledger.transactions (user_id, id, raw_id, type, direction, amount_paise, vendor_id, occurred_at, received_at, owed_paise)
+			VALUES ($1, $2, $3, 'expense', 'debit', $4, $5, $6, $6, 1000)`, d.UserID, bson.NewObjectID(), raw, paise, vendor, now.Add(time.Duration(i-2)*time.Minute))
+		must(err)
 	}
-	_, err = db.Collection("transactions").InsertMany(ctx, docs)
-	must(err)
 
 	o, err := s.Overview(ctx, now)
 	must(err)
@@ -99,21 +84,21 @@ func TestServiceEndToEnd(t *testing.T) {
 
 	// The rules store at most the cap (the week brief is on top) and running again repeats nothing.
 	must(s.Tick(ctx, now))
-	first, err := s.nudges.CountDocuments(ctx, bson.D{})
-	must(err)
+	first := nudges()
 	if first == 0 || first > maxPerDay+1 {
 		t.Fatalf("stored %d nudges", first)
 	}
 	s.Invalidate()
 	must(s.Tick(ctx, now))
-	if again, _ := s.nudges.CountDocuments(ctx, bson.D{}); again != first {
+	if again := nudges(); again != first {
 		t.Fatalf("second run stored more: %d then %d", first, again)
 	}
 
 	// Night is silent.
-	must(s.nudges.Drop(ctx))
+	_, err = d.Exec(ctx, `DELETE FROM ledger.nudges WHERE user_id = $1`, d.UserID)
+	must(err)
 	must(s.Tick(ctx, time.Date(2026, 11, 2, 23, 0, 0, 0, ist.Loc)))
-	if n, _ := s.nudges.CountDocuments(ctx, bson.D{}); n != 0 {
+	if n := nudges(); n != 0 {
 		t.Fatalf("stored %d nudges at night", n)
 	}
 
@@ -139,7 +124,7 @@ func TestServiceEndToEnd(t *testing.T) {
 	if len(in.History) != 1 || len(in.Muted) != 1 || in.Muted[0].Kind != kind {
 		t.Fatalf("history %d, muted %+v", len(in.History), in.Muted)
 	}
-	if err := s.SetNudge(ctx, "nope", "dismiss", now); err != mongo.ErrNoDocuments {
+	if err := s.SetNudge(ctx, "nope", "dismiss", now); err != db.ErrNotFound {
 		t.Fatalf("unknown id: %v", err)
 	}
 
@@ -173,5 +158,12 @@ func TestServiceEndToEnd(t *testing.T) {
 	}
 	if _, err := s.Tool(ctx, "purchase_check", 0, "", 0, now); err == nil {
 		t.Fatal("a zero amount should be refused")
+	}
+	// Nudges older than the keep time are dropped.
+	must(s.Tick(ctx, now.Add(nudgeKeep+48*time.Hour).Truncate(24*time.Hour).Add(18*time.Hour)))
+	var old int
+	must(d.QueryRow(ctx, `SELECT count(*) FROM ledger.nudges WHERE user_id = $1 AND created_at <= $2`, d.UserID, now).Scan(&old))
+	if old != 0 {
+		t.Fatalf("%d old nudges kept", old)
 	}
 }

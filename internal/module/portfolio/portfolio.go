@@ -17,10 +17,10 @@ var classes = [...]string{"equity", "debt", "gold", "cash"}
 
 // Target is the wanted mix in percent; the four add up to 100.
 type Target struct {
-	Equity float64 `json:"equity" bson:"equity"`
-	Debt   float64 `json:"debt" bson:"debt"`
-	Gold   float64 `json:"gold" bson:"gold"`
-	Cash   float64 `json:"cash" bson:"cash"`
+	Equity float64 `json:"equity" db:"equity"`
+	Debt   float64 `json:"debt" db:"debt"`
+	Gold   float64 `json:"gold" db:"gold"`
+	Cash   float64 `json:"cash" db:"cash"`
 }
 
 func (t Target) of(class string) float64 {

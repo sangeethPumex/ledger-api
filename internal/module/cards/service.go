@@ -2,46 +2,26 @@ package cards
 
 import (
 	"context"
-	"sort"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"ledger-backend/internal/db"
 	"ledger-backend/internal/module/emis"
 )
 
 type Service struct {
-	col  *mongo.Collection
-	txs  *mongo.Collection // owned by the transactions module
-	emis *mongo.Collection // owned by the emis module
-	pays *mongo.Collection // payments recorded by hand, owned here
-	vens *mongo.Collection // vendors module; read only, for display names
-	cats *mongo.Collection // categories module; read only, for display names
+	db   *db.DB
+	emis *emis.Service
 }
 
-func NewService(ctx context.Context, db *mongo.Database) (*Service, error) {
-	col := db.Collection(Collection)
-	_, err := col.Indexes().CreateOne(ctx, mongo.IndexModel{
-		Keys: bson.D{{Key: "name", Value: 1}}, Options: options.Index().SetUnique(true),
-	})
-	txs := db.Collection("transactions")
-	for _, f := range []string{"card_id", "paid_card_id"} { // partial: most transactions have neither
-		if err == nil {
-			_, err = txs.Indexes().CreateOne(ctx, mongo.IndexModel{
-				Keys:    bson.D{{Key: f, Value: 1}, {Key: "occurred_at", Value: -1}},
-				Options: options.Index().SetPartialFilterExpression(bson.M{f: bson.M{"$exists": true}}),
-			})
-		}
-	}
-	pays := db.Collection(PaymentsCollection)
-	if err == nil {
-		_, err = pays.Indexes().CreateOne(ctx, mongo.IndexModel{Keys: bson.D{{Key: "card_id", Value: 1}, {Key: "paid_at", Value: -1}}})
-	}
-	return &Service{col: col, txs: txs, emis: db.Collection(emis.Collection), pays: pays, vens: db.Collection("vendors"), cats: db.Collection("categories")}, err
-}
+func NewService(d *db.DB) *Service { return &Service{d, emis.NewService(d)} }
+
+const cols = `id, name, kind, bank, last4, network, limit_paise, billing_day, due_day, apr::float8 AS apr, outstanding_paise, outstanding_at, shared_with, created_at`
 
 // ErrShare is returned, with a message safe to show, when a limit cannot be shared as asked.
 type ErrShare string
@@ -54,23 +34,20 @@ func (s *Service) checkShare(ctx context.Context, self *bson.ObjectID, owner bso
 	if self != nil && *self == owner {
 		return ErrShare("a card cannot share its limit with itself")
 	}
-	var o Card
-	switch err := s.col.FindOne(ctx, bson.M{"_id": owner}).Decode(&o); {
-	case err == mongo.ErrNoDocuments:
+	var name string
+	var shares, owns bool
+	err := s.db.QueryRow(ctx, `SELECT name, shared_with IS NOT NULL,
+			EXISTS (SELECT 1 FROM ledger.credit_cards WHERE user_id = $1 AND shared_with = $3::text)
+		FROM ledger.credit_cards WHERE user_id = $1 AND id = $2`, s.db.UserID, owner, self).Scan(&name, &shares, &owns)
+	switch {
+	case errors.Is(err, db.ErrNotFound):
 		return ErrShare("the card to share a limit with was not found")
 	case err != nil:
 		return err
-	case o.SharedWith != nil:
-		return ErrShare(o.Name + " already shares another card's limit; pick the card that owns it")
-	}
-	if self != nil {
-		n, err := s.col.CountDocuments(ctx, bson.M{"shared_with": *self})
-		if err != nil {
-			return err
-		}
-		if n > 0 {
-			return ErrShare("other cards share this card's limit, so it cannot share another")
-		}
+	case shares:
+		return ErrShare(name + " already shares another card's limit; pick the card that owns it")
+	case owns:
+		return ErrShare("other cards share this card's limit, so it cannot share another")
 	}
 	return nil
 }
@@ -87,107 +64,71 @@ func (s *Service) Create(ctx context.Context, c Card) (*Card, error) {
 	if c.Kind == "" {
 		c.Kind = KindCredit
 	}
-	if _, err := s.col.InsertOne(ctx, c); err != nil {
+	err := s.db.Tx(ctx, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `INSERT INTO ledger.credit_cards (user_id, id, name, kind, bank, last4, network, limit_paise, billing_day, due_day, apr,
+				outstanding_paise, outstanding_at, shared_with, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+			s.db.UserID, c.ID, c.Name, c.Kind, c.Bank, c.Last4, c.Network, c.LimitPaise, c.BillingDay, c.DueDay, c.Apr,
+			c.OutstandingPaise, c.OutstandingAt, c.SharedWith, c.CreatedAt); err != nil {
+			return err
+		}
+		if c.Last4 == "" {
+			return nil
+		}
+		_, err := tx.Exec(ctx, `UPDATE ledger.transactions SET card_id = $2 WHERE user_id = $1 AND account_last4 = $3 AND account_id IS NULL AND card_id IS NULL`,
+			s.db.UserID, c.ID, c.Last4)
+		return err
+	})
+	if err != nil {
 		return nil, err
-	}
-	if c.Last4 != "" {
-		_, err := s.txs.UpdateMany(ctx,
-			bson.M{"account_last4": c.Last4, "account_id": bson.M{"$exists": false}, "card_id": bson.M{"$exists": false}},
-			bson.M{"$set": bson.M{"card_id": c.ID}})
-		return &c, err
 	}
 	return &c, nil
 }
 
 // Update applies the patch. Empty strings and zero numbers clear an optional field; a negative outstanding clears the manual one.
 func (s *Service) Update(ctx context.Context, id bson.ObjectID, p Patch) error {
-	set, unset := bson.M{}, bson.M{}
-	put := func(key string, v any, clear bool) {
-		if clear {
-			unset[key] = ""
-		} else {
-			set[key] = v
+	if p == (Patch{}) {
+		return db.ErrNotFound
+	}
+	trimmed := func(v *string) *string {
+		if v == nil {
+			return nil
 		}
+		t := strings.TrimSpace(*v)
+		return &t
 	}
-	if p.Name != nil {
-		set["name"] = strings.TrimSpace(*p.Name)
-	}
-	if p.Kind != nil {
-		set["kind"] = *p.Kind
-	}
-	if p.Bank != nil {
-		b := strings.TrimSpace(*p.Bank)
-		put("bank", b, b == "")
-	}
-	if p.Last4 != nil {
-		l := strings.TrimSpace(*p.Last4)
-		put("last4", l, l == "")
-	}
-	if p.Network != nil {
-		put("network", *p.Network, *p.Network == "")
-	}
-	if p.LimitPaise != nil {
-		put("limit_paise", *p.LimitPaise, *p.LimitPaise == 0)
-	}
-	if p.BillingDay != nil {
-		put("billing_day", *p.BillingDay, *p.BillingDay == 0)
-	}
-	if p.DueDay != nil {
-		put("due_day", *p.DueDay, *p.DueDay == 0)
-	}
-	if p.Apr != nil {
-		put("apr", *p.Apr, *p.Apr == 0)
-	}
-	if p.OutstandingPaise != nil {
-		put("outstanding_paise", *p.OutstandingPaise, *p.OutstandingPaise < 0)
-		put("outstanding_at", time.Now().UTC(), *p.OutstandingPaise < 0)
-	}
-	if p.SharedWith != nil {
-		if *p.SharedWith == "" {
-			unset["shared_with"] = ""
-		} else {
-			owner, _ := bson.ObjectIDFromHex(*p.SharedWith)
-			if err := s.checkShare(ctx, &id, owner); err != nil {
-				return err
-			}
-			set["shared_with"] = owner
-			delete(set, "limit_paise") // the owner's limit applies instead
-			unset["limit_paise"] = ""
+	var owner *bson.ObjectID
+	if p.SharedWith != nil && *p.SharedWith != "" {
+		o, _ := bson.ObjectIDFromHex(*p.SharedWith)
+		if err := s.checkShare(ctx, &id, o); err != nil {
+			return err
 		}
+		owner = &o
+		zero := int64(0)
+		p.LimitPaise = &zero // the owner's limit applies instead
 	}
-	upd := bson.M{}
-	if len(set) > 0 {
-		upd["$set"] = set
-	}
-	if len(unset) > 0 {
-		upd["$unset"] = unset
-	}
-	if len(upd) == 0 {
-		return mongo.ErrNoDocuments
-	}
-	r, err := s.col.UpdateByID(ctx, id, upd)
-	if err == nil && r.MatchedCount == 0 {
-		return mongo.ErrNoDocuments
-	}
-	return err
+	return s.db.One(ctx, `UPDATE ledger.credit_cards SET
+			name = coalesce($3, name), kind = coalesce($4, kind), bank = coalesce($5, bank), last4 = coalesce($6, last4), network = coalesce($7, network),
+			limit_paise = coalesce($8, limit_paise), billing_day = coalesce($9, billing_day), due_day = coalesce($10, due_day), apr = coalesce($11, apr),
+			outstanding_paise = CASE WHEN $12::bigint IS NULL THEN outstanding_paise WHEN $12 >= 0 THEN $12 END,
+			outstanding_at = CASE WHEN $12::bigint IS NULL THEN outstanding_at WHEN $12 >= 0 THEN now() END,
+			shared_with = CASE WHEN $13 THEN $14 ELSE shared_with END
+		WHERE user_id = $1 AND id = $2`,
+		s.db.UserID, id, trimmed(p.Name), p.Kind, trimmed(p.Bank), trimmed(p.Last4), p.Network, p.LimitPaise, p.BillingDay, p.DueDay, p.Apr,
+		p.OutstandingPaise, p.SharedWith != nil, owner)
 }
 
 // Exists reports whether a card with this id is there.
-func (s *Service) Exists(ctx context.Context, id bson.ObjectID) (bool, error) {
-	n, err := s.col.CountDocuments(ctx, bson.M{"_id": id})
-	return n > 0, err
+func (s *Service) Exists(ctx context.Context, id bson.ObjectID) (ok bool, err error) {
+	err = s.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM ledger.credit_cards WHERE user_id = $1 AND id = $2)`, s.db.UserID, id).Scan(&ok)
+	return ok, err
 }
 
 func (s *Service) Match(ctx context.Context, bank, last4 string) (*Card, error) {
 	if last4 == "" {
 		return nil, nil
 	}
-	cur, err := s.col.Find(ctx, bson.M{"last4": last4})
+	all, err := db.All[Card](ctx, s.db, `SELECT `+cols+` FROM ledger.credit_cards WHERE user_id = $1 AND last4 = $2`, s.db.UserID, last4)
 	if err != nil {
-		return nil, err
-	}
-	var all []Card
-	if err := cur.All(ctx, &all); err != nil {
 		return nil, err
 	}
 	if len(all) == 1 {
@@ -202,12 +143,7 @@ func (s *Service) Match(ctx context.Context, bank, last4 string) (*Card, error) 
 }
 
 func (s *Service) List(ctx context.Context) ([]Card, error) {
-	cur, err := s.col.Find(ctx, bson.D{}, options.Find().SetSort(bson.D{{Key: "name", Value: 1}}))
-	if err != nil {
-		return nil, err
-	}
-	out := []Card{}
-	return out, cur.All(ctx, &out)
+	return db.All[Card](ctx, s.db, `SELECT `+cols+` FROM ledger.credit_cards WHERE user_id = $1 ORDER BY name`, s.db.UserID)
 }
 
 // sums is one card's money in the running cycle (spent, n, paid) and in the cycle before it (billed).
@@ -218,134 +154,80 @@ type sums struct {
 	n                   int
 }
 
-// cycleSums reads every card's figures in one aggregation, served by the (card_id, occurred_at) index.
-// Cards with a billing and due day look back one extra cycle for their statement.
+// cardTxns is, for the card c.card since c.since, the spends on it and the payments the user linked to it from a bank account
+// (paid_card_id; their type is card_bill_payment). A linked payment belongs to the card it paid, whatever account it left. Each half is
+// served by its own partial index. %s is the column that dates a row.
+const cardTxns = `(
+	SELECT type, amount_paise, occurred_at, received_at FROM ledger.transactions
+	WHERE user_id = $1 AND card_id = c.card AND paid_card_id IS NULL AND %[1]s >= c.since AND type IN ('expense', 'atm', 'refund', 'card_bill_payment')
+	UNION ALL
+	SELECT type, amount_paise, occurred_at, received_at FROM ledger.transactions WHERE user_id = $1 AND paid_card_id = c.card AND %[1]s >= c.since)`
+
+// cycleSums reads every card's figures in one query. Cards with a billing and due day look back one extra cycle for their statement.
+// Payments recorded by hand count like linked bank payments.
 func (s *Service) cycleSums(ctx context.Context, cards []Card, now time.Time) (map[bson.ObjectID]*sums, error) {
 	out := map[bson.ObjectID]*sums{}
-	if len(cards) == 0 {
-		return out, nil
-	}
-	var scope bson.A
-	var curStart []bson.M // $switch branches: the cycle start of each card
+	var ids []bson.ObjectID
+	var starts, sinces []time.Time
 	for _, c := range cards {
 		cs := CycleStart(c, now)
 		since := cs
 		if c.BillingDay > 0 && c.DueDay > 0 {
 			since = CycleStart(c, cs.AddDate(0, 0, -1))
 		}
-		// Spends on the card, and payments the user linked to it from a bank account (paid_card_id; their type is card_bill_payment).
-		scope = append(scope,
-			bson.M{"card_id": c.ID, "occurred_at": bson.M{"$gte": since}, "type": bson.M{"$in": bson.A{"expense", "atm", "refund", "card_bill_payment"}}},
-			bson.M{"paid_card_id": c.ID, "occurred_at": bson.M{"$gte": since}})
-		curStart = append(curStart, bson.M{"case": bson.M{"$eq": bson.A{"$_card", c.ID}}, "then": cs})
+		ids, starts, sinces = append(ids, c.ID), append(starts, cs), append(sinces, since)
 		out[c.ID] = &sums{}
 	}
-	cur, err := s.txs.Aggregate(ctx, mongo.Pipeline{
-		{{Key: "$match", Value: bson.M{"$or": scope}}},
-		// a linked payment belongs to the card it paid, whatever account it left
-		{{Key: "$addFields", Value: bson.M{"_card": bson.M{"$ifNull": bson.A{"$paid_card_id", "$card_id"}}}}},
-		{{Key: "$group", Value: bson.M{
-			"_id":   bson.M{"card": "$_card", "type": "$type", "cur": bson.M{"$gte": bson.A{"$occurred_at", bson.M{"$switch": bson.M{"branches": curStart}}}}},
-			"paise": bson.M{"$sum": "$amount_paise"}, "n": bson.M{"$sum": 1},
-		}}},
-	})
+	if len(cards) == 0 {
+		return out, nil
+	}
+	rows, err := s.db.Query(ctx, `
+		SELECT c.card,
+			coalesce(sum(CASE t.type WHEN 'refund' THEN -t.amount_paise ELSE t.amount_paise END) FILTER (WHERE t.type <> 'card_bill_payment' AND t.occurred_at >= c.cur), 0)::bigint,
+			count(*) FILTER (WHERE t.type <> 'card_bill_payment' AND t.occurred_at >= c.cur),
+			coalesce(sum(CASE t.type WHEN 'refund' THEN -t.amount_paise ELSE t.amount_paise END) FILTER (WHERE t.type <> 'card_bill_payment' AND t.occurred_at < c.cur), 0)::bigint,
+			(coalesce(sum(t.amount_paise) FILTER (WHERE t.type = 'card_bill_payment' AND t.occurred_at >= c.cur), 0)
+				+ coalesce((SELECT sum(amount_paise) FROM ledger.card_payments p WHERE p.user_id = $1 AND p.card_id = c.card AND p.paid_at >= c.cur), 0))::bigint
+		FROM unnest($2::text[], $3::timestamptz[], $4::timestamptz[]) AS c(card, cur, since)
+		LEFT JOIN LATERAL `+fmt.Sprintf(cardTxns, "occurred_at")+` t ON true
+		GROUP BY c.card, c.cur`, s.db.UserID, ids, starts, sinces)
 	if err != nil {
 		return nil, err
 	}
-	var rows []struct {
-		ID struct {
-			Card bson.ObjectID `bson:"card"`
-			Type string        `bson:"type"`
-			Cur  bool          `bson:"cur"`
-		} `bson:"_id"`
-		Paise int64 `bson:"paise"`
-		N     int   `bson:"n"`
-	}
-	if err := cur.All(ctx, &rows); err != nil {
-		return nil, err
-	}
-	for _, r := range rows {
-		t := out[r.ID.Card]
-		switch {
-		case t == nil:
-		case r.ID.Type == "card_bill_payment":
-			if r.ID.Cur {
-				t.paid += r.Paise
-			}
-		default:
-			p := r.Paise
-			if r.ID.Type == "refund" {
-				p = -p
-			}
-			if r.ID.Cur {
-				t.spent, t.n = t.spent+p, t.n+r.N
-			} else {
-				t.billed += p
-			}
-		}
-	}
-	return out, s.manualPaid(ctx, cards, now, out)
+	var id bson.ObjectID
+	var t sums
+	_, err = pgx.ForEachRow(rows, []any{&id, &t.spent, &t.n, &t.billed, &t.paid}, func() error {
+		v := t
+		out[id] = &v
+		return nil
+	})
+	return out, err
 }
 
 // Payment is one bill payment for a card: a linked bank transaction (Source "transaction") or one recorded by hand ("manual").
 // ID is the transaction's or the record's id; only manual payments can be deleted.
 type Payment struct {
-	ID           bson.ObjectID  `json:"id"`
-	Source       string         `json:"source"`
-	Note         string         `json:"note,omitempty"`
-	TxnID        *bson.ObjectID `json:"txn_id,omitempty"`
-	At           time.Time      `json:"at"` // when the payment message arrived
-	AmountPaise  int64          `json:"amount_paise"`
-	AccountID    *bson.ObjectID `json:"account_id,omitempty"` // the bank account it left
-	Bank         string         `json:"bank,omitempty"`
-	AccountLast4 string         `json:"account_last4,omitempty"`
-	Payee        string         `json:"payee,omitempty"`
+	ID           bson.ObjectID  `json:"id" db:"id"`
+	Source       string         `json:"source" db:"source"`
+	Note         string         `json:"note,omitempty" db:"note"`
+	TxnID        *bson.ObjectID `json:"txn_id,omitempty" db:"txn_id"`
+	At           time.Time      `json:"at" db:"at"` // when the payment message arrived
+	AmountPaise  int64          `json:"amount_paise" db:"amount_paise"`
+	AccountID    *bson.ObjectID `json:"account_id,omitempty" db:"account_id"` // the bank account it left
+	Bank         string         `json:"bank,omitempty" db:"bank"`
+	AccountLast4 string         `json:"account_last4,omitempty" db:"account_last4"`
+	Payee        string         `json:"payee,omitempty" db:"payee"`
 }
 
-// Payments lists the bill payments linked to a card (transactions in "Credit card payments" that name it), newest first.
-// Served by the partial paid_card_id index.
+// Payments lists the bill payments on a card, linked from bank transactions or recorded by hand, newest first.
 func (s *Service) Payments(ctx context.Context, id bson.ObjectID, limit int64) ([]Payment, error) {
-	cur, err := s.txs.Find(ctx, bson.M{"paid_card_id": id}, options.Find().SetSort(bson.D{{Key: "received_at", Value: -1}, {Key: "_id", Value: -1}}).SetLimit(limit))
-	if err != nil {
-		return nil, err
-	}
-	var docs []struct {
-		ID           bson.ObjectID  `bson:"_id"`
-		ReceivedAt   time.Time      `bson:"received_at"`
-		OccurredAt   time.Time      `bson:"occurred_at"`
-		AmountPaise  int64          `bson:"amount_paise"`
-		AccountID    *bson.ObjectID `bson:"account_id"`
-		Bank         string         `bson:"bank"`
-		AccountLast4 string         `bson:"account_last4"`
-		RawVendor    string         `bson:"raw_vendor"`
-	}
-	if err := cur.All(ctx, &docs); err != nil {
-		return nil, err
-	}
-	out := make([]Payment, len(docs))
-	for i, d := range docs {
-		at := d.ReceivedAt
-		if at.IsZero() {
-			at = d.OccurredAt
-		}
-		out[i] = Payment{ID: d.ID, Source: "transaction", TxnID: &docs[i].ID, At: at, AmountPaise: d.AmountPaise, AccountID: d.AccountID, Bank: d.Bank, AccountLast4: d.AccountLast4, Payee: d.RawVendor}
-	}
-	mc, err := s.pays.Find(ctx, bson.M{"card_id": id}, options.Find().SetSort(bson.D{{Key: "paid_at", Value: -1}}).SetLimit(limit))
-	if err != nil {
-		return nil, err
-	}
-	var ms []ManualPayment
-	if err := mc.All(ctx, &ms); err != nil {
-		return nil, err
-	}
-	for _, m := range ms {
-		out = append(out, Payment{ID: m.ID, Source: "manual", Note: m.Note, At: m.PaidAt, AmountPaise: m.AmountPaise, AccountID: m.AccountID})
-	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].At.After(out[j].At) })
-	if int64(len(out)) > limit {
-		out = out[:limit]
-	}
-	return out, nil
+	return db.All[Payment](ctx, s.db, `
+		(SELECT id, 'transaction' AS source, '' AS note, id AS txn_id, received_at AS at, amount_paise, account_id, bank, account_last4, raw_vendor AS payee
+		 FROM ledger.transactions WHERE user_id = $1 AND paid_card_id = $2 ORDER BY received_at DESC, id DESC LIMIT $3)
+		UNION ALL
+		(SELECT id, 'manual', note, NULL, paid_at, amount_paise, account_id, '', '', ''
+		 FROM ledger.card_payments WHERE user_id = $1 AND card_id = $2 ORDER BY paid_at DESC LIMIT $3)
+		ORDER BY at DESC LIMIT $3`, s.db.UserID, id, limit)
 }
 
 type lastPayment struct {
@@ -354,100 +236,61 @@ type lastPayment struct {
 	paise int64
 }
 
-// lastPayments is, per card, how many linked payments there are and the latest one: a single grouped read of the partial paid_card_id index.
+// lastPayments is, per card, how many payments there are (linked and by hand) and the latest.
 func (s *Service) lastPayments(ctx context.Context) (map[bson.ObjectID]lastPayment, error) {
-	at := bson.M{"$ifNull": bson.A{"$received_at", "$occurred_at"}}
-	cur, err := s.txs.Aggregate(ctx, mongo.Pipeline{
-		{{Key: "$match", Value: bson.M{"paid_card_id": bson.M{"$exists": true}}}},
-		{{Key: "$group", Value: bson.M{
-			"_id": "$paid_card_id", "n": bson.M{"$sum": 1},
-			"last": bson.M{"$top": bson.M{"sortBy": bson.M{"received_at": -1, "_id": -1}, "output": bson.M{"at": at, "paise": "$amount_paise"}}},
-		}}},
-	})
+	rows, err := s.db.Query(ctx, `
+		SELECT DISTINCT ON (card) card, count(*) OVER (PARTITION BY card), at, paise FROM (
+			SELECT paid_card_id AS card, id, received_at AS at, amount_paise AS paise FROM ledger.transactions WHERE user_id = $1 AND paid_card_id IS NOT NULL
+			UNION ALL
+			SELECT card_id, id, paid_at, amount_paise FROM ledger.card_payments WHERE user_id = $1) p
+		ORDER BY card, at DESC, id DESC`, s.db.UserID)
 	if err != nil {
 		return nil, err
 	}
-	var rows []struct {
-		ID   bson.ObjectID `bson:"_id"`
-		N    int           `bson:"n"`
-		Last struct {
-			At    time.Time `bson:"at"`
-			Paise int64     `bson:"paise"`
-		} `bson:"last"`
-	}
-	if err := cur.All(ctx, &rows); err != nil {
-		return nil, err
-	}
-	out := make(map[bson.ObjectID]lastPayment, len(rows))
-	for _, r := range rows {
-		out[r.ID] = lastPayment{r.N, r.Last.At, r.Last.Paise}
-	}
-	return out, nil
+	out := map[bson.ObjectID]lastPayment{}
+	var id bson.ObjectID
+	var p lastPayment
+	_, err = pgx.ForEachRow(rows, []any{&id, &p.n, &p.at, &p.paise}, func() error { out[id] = p; return nil })
+	return out, err
 }
 
 // sinceOutstanding is, per card with an entered outstanding, the net of spends (and cash withdrawals) less refunds and bill payments
-// dated after the outstanding was entered. Positive means more is owed.
+// dated after the outstanding was entered. Positive means more is owed. SMS dates often have no time (midnight), so "after" is judged by
+// when the message arrived.
 func (s *Service) sinceOutstanding(ctx context.Context, cards []Card) (map[bson.ObjectID]int64, error) {
 	out := map[bson.ObjectID]int64{}
-	var scope bson.A
+	var ids []bson.ObjectID
+	var at []time.Time
 	for _, c := range cards {
-		if c.OutstandingPaise == nil || c.OutstandingAt == nil {
-			continue
+		if c.OutstandingPaise != nil && c.OutstandingAt != nil {
+			ids, at = append(ids, c.ID), append(at, *c.OutstandingAt)
 		}
-		// SMS dates often have no time (midnight), so judge "after" by when the message arrived, falling back to occurred_at.
-		after := bson.A{
-			bson.M{"received_at": bson.M{"$gte": *c.OutstandingAt}},
-			bson.M{"received_at": bson.M{"$exists": false}, "occurred_at": bson.M{"$gte": *c.OutstandingAt}},
-		}
-		scope = append(scope,
-			bson.M{"card_id": c.ID, "$or": after, "type": bson.M{"$in": bson.A{"expense", "atm", "refund", "card_bill_payment"}}},
-			bson.M{"paid_card_id": c.ID, "$or": after})
 	}
-	if len(scope) == 0 {
+	if len(ids) == 0 {
 		return out, nil
 	}
-	cur, err := s.txs.Aggregate(ctx, mongo.Pipeline{
-		{{Key: "$match", Value: bson.M{"$or": scope}}},
-		{{Key: "$group", Value: bson.M{
-			"_id":   bson.M{"card": bson.M{"$ifNull": bson.A{"$paid_card_id", "$card_id"}}, "type": "$type"},
-			"paise": bson.M{"$sum": "$amount_paise"},
-		}}},
-	})
+	rows, err := s.db.Query(ctx, `
+		SELECT c.card, sum(CASE WHEN t.type IN ('refund', 'card_bill_payment') THEN -t.amount_paise ELSE t.amount_paise END)::bigint
+		FROM unnest($2::text[], $3::timestamptz[]) AS c(card, since)
+		CROSS JOIN LATERAL `+fmt.Sprintf(cardTxns, "received_at")+` t
+		GROUP BY c.card`, s.db.UserID, ids, at)
 	if err != nil {
 		return nil, err
 	}
-	var rows []struct {
-		ID struct {
-			Card bson.ObjectID `bson:"card"`
-			Type string        `bson:"type"`
-		} `bson:"_id"`
-		Paise int64 `bson:"paise"`
-	}
-	if err := cur.All(ctx, &rows); err != nil {
-		return nil, err
-	}
-	for _, r := range rows {
-		if r.ID.Type == "refund" || r.ID.Type == "card_bill_payment" {
-			r.Paise = -r.Paise
-		}
-		out[r.ID.Card] += r.Paise
-	}
-	return out, nil
+	var id bson.ObjectID
+	var paise int64
+	_, err = pgx.ForEachRow(rows, []any{&id, &paise}, func() error { out[id] = paise; return nil })
+	return out, err
 }
 
-// Views lists every card with its cycle spend, limit use, statement and linked loans: three queries however many cards there are.
+// Views lists every card with its cycle spend, limit use, statement and linked loans: the same few queries however many cards there are.
 func (s *Service) Views(ctx context.Context, now time.Time) ([]View, error) {
 	cards, err := s.List(ctx)
 	if err != nil {
 		return nil, err
 	}
-	// Only the fields Compute reads: payment history and statements can be large.
-	cur, err := s.emis.Find(ctx, bson.M{"cardId": bson.M{"$exists": true}}, options.Find().SetProjection(bson.M{"payments": 0, "ledger": 0, "rates": 0}))
+	linked, err := s.emis.Linked(ctx)
 	if err != nil {
-		return nil, err
-	}
-	var linked []emis.Emi
-	if err := cur.All(ctx, &linked); err != nil {
 		return nil, err
 	}
 	byCard := map[bson.ObjectID][]emis.Emi{}
@@ -461,10 +304,6 @@ func (s *Service) Views(ctx context.Context, now time.Time) ([]View, error) {
 		return nil, err
 	}
 	last, err := s.lastPayments(ctx)
-	if err != nil {
-		return nil, err
-	}
-	manual, err := s.manualLast(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -482,7 +321,7 @@ func (s *Service) Views(ctx context.Context, now time.Time) ([]View, error) {
 		out[i] = Compute(c, t.spent, t.n, byCard[c.ID], now)
 		out[i].Statement = BuildStatement(c, t.billed, t.paid, now)
 		out[i].AddUnpaidStatement()
-		if p := mergeLast(last[c.ID], manual[c.ID]); p.n > 0 {
+		if p := last[c.ID]; p.n > 0 {
 			out[i].Payments, out[i].LastPaymentAt, out[i].LastPaymentPaise = p.n, &p.at, p.paise
 		}
 	}

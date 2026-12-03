@@ -4,25 +4,18 @@ package purge
 
 import (
 	"context"
+	"github.com/jackc/pgx/v5"
+	"ledger-backend/internal/db"
 	"net/http"
 	"time"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-
 	"ledger-backend/internal/httpx"
 	"ledger-backend/internal/ist"
-	"ledger-backend/internal/module/accounts"
 )
 
-type Service struct {
-	db       *mongo.Database
-	accounts *accounts.Service
-}
+type Service struct{ db *db.DB }
 
-func NewService(db *mongo.Database, a *accounts.Service) *Service {
-	return &Service{db: db, accounts: a}
-}
+func NewService(d *db.DB) *Service { return &Service{d} }
 
 // Fold is how an account's opening moves so its balance stays the same. Paise.
 type Fold struct {
@@ -49,85 +42,50 @@ func (s *Service) Run(ctx context.Context, before string, apply bool) (*Report, 
 	if err != nil {
 		return nil, err
 	}
-	cutUTC := cut.UTC()
-	rep := &Report{Before: before, Applied: apply, Accounts: []Fold{}}
-	txs, raw := s.db.Collection("transactions"), s.db.Collection("raw_transactions")
-	oldTx := bson.M{"received_at": bson.M{"$lt": cutUTC}}
-
-	accs, err := s.accounts.Raw(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var folds []mongo.WriteModel
-	for _, a := range accs {
-		if !a.OpeningAt.Before(cut) {
-			continue
+	var rep *Report
+	// One snapshot for the sums and the deletes, and one commit: otherwise a failure or a late arrival could count old movement twice or lose it.
+	err = pgx.BeginTxFunc(ctx, s.db.Pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead}, func(tx pgx.Tx) error {
+		rep = &Report{Before: before, Applied: apply, Accounts: []Fold{}}
+		type fold struct {
+			ID      string
+			Account string
+			Opening int64
+			Net     int64
 		}
-		cur, err := txs.Aggregate(ctx, mongo.Pipeline{
-			{{Key: "$match", Value: bson.M{"account_id": a.ID}}},
-			{{Key: "$addFields", Value: bson.M{"_at": bson.M{"$ifNull": bson.A{"$received_at", "$occurred_at"}}}}},
-			{{Key: "$match", Value: bson.M{"_at": bson.M{"$gte": a.OpeningAt, "$lt": cutUTC}}}},
-			{{Key: "$group", Value: bson.M{"_id": nil, "net": bson.M{"$sum": accounts.SignedExpr()}}}},
-		})
+		rows, err := tx.Query(ctx, `SELECT a.id, a.name, a.opening_balance_paise,
+				coalesce((SELECT sum(t.signed_paise) FROM ledger.transactions t
+					WHERE t.user_id = a.user_id AND t.account_id = a.id AND t.received_at >= a.opening_at AND t.received_at < $2), 0)::bigint
+			FROM ledger.accounts a WHERE a.user_id = $1 AND a.opening_at < $2 ORDER BY a.name`, s.db.UserID, cut)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		var res []struct {
-			Net int64 `bson:"net"`
+		folds, err := pgx.CollectRows(rows, pgx.RowToStructByPos[fold])
+		if err != nil {
+			return err
 		}
-		if err := cur.All(ctx, &res); err != nil {
-			return nil, err
+		b := &pgx.Batch{}
+		for _, f := range folds {
+			rep.Accounts = append(rep.Accounts, Fold{Account: f.Account, Opening: f.Opening, NewOpening: f.Opening + f.Net, Folded: f.Net})
 		}
-		var net int64
-		if len(res) > 0 {
-			net = res[0].Net
+		// The month holding the cut-off is kept.
+		b.Queue(`SELECT (SELECT count(*) FROM ledger.transactions WHERE user_id = $1 AND received_at < $2),
+				(SELECT count(*) FROM ledger.raw_transactions WHERE user_id = $1 AND received_at < $2),
+				(SELECT count(*) FROM ledger.networth_months WHERE user_id = $1 AND month < date_trunc('month', $3::text::date)::date),
+				(SELECT count(*) FROM ledger.daily_snapshots WHERE user_id = $1 AND day < $3::text::date)`, s.db.UserID, cut, before).
+			QueryRow(func(row pgx.Row) error { return row.Scan(&rep.Transactions, &rep.Raw, &rep.NetWorth, &rep.Snapshots) })
+		if apply {
+			for _, f := range folds {
+				b.Queue(`UPDATE ledger.accounts SET opening_balance_paise = $3, opening_at = $4 WHERE user_id = $1 AND id = $2`, s.db.UserID, f.ID, f.Opening+f.Net, cut)
+			}
+			b.Queue(`DELETE FROM ledger.transactions WHERE user_id = $1 AND received_at < $2`, s.db.UserID, cut)
+			b.Queue(`DELETE FROM ledger.raw_transactions WHERE user_id = $1 AND received_at < $2`, s.db.UserID, cut)
+			b.Queue(`DELETE FROM ledger.networth_months WHERE user_id = $1 AND month < date_trunc('month', $2::text::date)::date`, s.db.UserID, before)
+			b.Queue(`DELETE FROM ledger.daily_snapshots WHERE user_id = $1 AND day < $2::text::date`, s.db.UserID, before)
 		}
-		rep.Accounts = append(rep.Accounts, Fold{Account: a.Name, Opening: a.OpeningBalancePaise, NewOpening: a.OpeningBalancePaise + net, Folded: net})
-		folds = append(folds, mongo.NewUpdateOneModel().SetFilter(bson.M{"_id": a.ID}).
-			SetUpdate(bson.M{"$set": bson.M{"opening_balance_paise": a.OpeningBalancePaise + net, "opening_at": cutUTC}}))
-	}
-
-	monthCut := before[:7] // net-worth rows are keyed "2026-09"; the month holding the cut-off is kept
-	counts := []struct {
-		col *mongo.Collection
-		q   bson.M
-		to  *int64
-	}{
-		{txs, oldTx, &rep.Transactions},
-		{raw, oldTx, &rep.Raw},
-		{s.db.Collection("networth"), bson.M{"_id": bson.M{"$lt": monthCut}}, &rep.NetWorth},
-		{s.db.Collection("daily_snapshots"), bson.M{"_id": bson.M{"$lt": before}}, &rep.Snapshots},
-	}
-	for _, c := range counts {
-		if *c.to, err = c.col.CountDocuments(ctx, c.q); err != nil {
-			return nil, err
-		}
-	}
-	if !apply {
-		return rep, nil
-	}
-
-	// The balance fold and the transaction delete commit together, or a failure could count the old movement twice.
-	sess, err := s.db.Client().StartSession()
+		return tx.SendBatch(ctx, b).Close()
+	})
 	if err != nil {
 		return nil, err
-	}
-	defer sess.EndSession(ctx)
-	if _, err = sess.WithTransaction(ctx, func(ctx context.Context) (any, error) {
-		if len(folds) > 0 {
-			if _, err := s.db.Collection("accounts").BulkWrite(ctx, folds); err != nil {
-				return nil, err
-			}
-		}
-		_, err := txs.DeleteMany(ctx, oldTx)
-		return nil, err
-	}); err != nil {
-		return nil, err
-	}
-	for _, c := range counts[1:] {
-		if _, err := c.col.DeleteMany(ctx, c.q); err != nil {
-			return nil, err
-		}
 	}
 	return rep, nil
 }
