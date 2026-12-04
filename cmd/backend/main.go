@@ -292,7 +292,7 @@ func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client,
 	vehicles.RegisterRoutes(mux, vehicles.NewController(vehSvc), auth)
 	purge.RegisterRoutes(mux, purge.NewController(purge.NewService(d)), auth)
 
-	planner.RegisterRoutes(mux, d, plannerDB, plannerPerson(u), team, func(h http.Handler) http.Handler { return h }) // shared data, so not in this user's cache
+	planner.RegisterRoutes(mux, plannerDB, plannerPerson(u), team, func(h http.Handler) http.Handler { return h }) // shared data, so not in this user's cache
 
 	return mux
 }

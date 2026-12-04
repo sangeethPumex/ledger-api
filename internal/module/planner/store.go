@@ -8,6 +8,8 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/mail"
+	"slices"
 	"strings"
 	"time"
 
@@ -64,6 +66,8 @@ func (s store) serve(h handler) http.Handler {
 	})
 }
 
+var writeJSON = httpx.WriteJSON
+
 func (s store) listTeam(w http.ResponseWriter, _ *http.Request, _ Person) error {
 	httpx.WriteJSON(w, 200, s.people)
 	return nil
@@ -96,6 +100,17 @@ var (
 	text    = value(func(string) bool { return true })
 	integer = value(func(int64) bool { return true })
 	paise   = value(func(n int64) bool { return n >= 0 })
+	count64 = paise // any other whole number that cannot be negative
+	boolean = value(func(bool) bool { return true })
+
+	paymentMode = oneOf("cash", "upi", "card", "bank_transfer", "other")
+)
+
+var (
+	email = value(func(v string) bool {
+		a, err := mail.ParseAddress(v)
+		return v == "" || err == nil && a.Address == v
+	})
 )
 
 func name(raw json.RawMessage) (any, bool) {
@@ -105,7 +120,35 @@ func name(raw json.RawMessage) (any, bool) {
 	return v, err == nil && v != ""
 }
 
-// date is the one kind that may be null, which clears it.
+func oneOf(allowed ...string) field {
+	return value(func(v string) bool { return slices.Contains(allowed, v) })
+}
+
+// nullable lets null clear the value.
+func nullable(f field) field {
+	return func(raw json.RawMessage) (any, bool) {
+		if isNull(raw) {
+			return nil, true
+		}
+		return f(raw)
+	}
+}
+
+// ref is the id of another document, or null.
+var ref = nullable(func(raw json.RawMessage) (any, bool) {
+	var v string
+	if json.Unmarshal(raw, &v) != nil {
+		return nil, false
+	}
+	id, err := bson.ObjectIDFromHex(v)
+	return id, err == nil
+})
+
+var eventList = value(func(v []string) bool {
+	return !slices.ContainsFunc(v, func(e string) bool { return e != "wedding" && e != "reception" })
+})
+
+// date may be null, which clears it.
 func date(raw json.RawMessage) (any, bool) {
 	if isNull(raw) {
 		return nil, true
