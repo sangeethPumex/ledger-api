@@ -108,6 +108,7 @@ type Service struct {
 	insights *insights.Service
 	snaps    *snapshots.Service
 	push     *brainjogger.Service
+	wedding  WeddingSpend
 
 	flight singleflight.Group
 	mu     sync.Mutex
@@ -250,6 +251,7 @@ func (s *Service) gather(ctx context.Context, now time.Time) (*State, error) {
 		}
 	}
 	st.AccountsMoved = len(seenMoved)
+	s.excludeWedding(ctx, st)
 
 	// The vendor scan is optional: without it there are no subscription insights, but safe-to-spend still works.
 	st.Recurring = s.recurring(ctx, now)

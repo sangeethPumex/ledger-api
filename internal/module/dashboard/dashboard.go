@@ -65,6 +65,7 @@ type Cashflow struct {
 	Vendors      []Flow   `json:"vendors"` // where spending went, by vendor; the biggest few and "Other"
 	Daily        []Day    `json:"daily"`
 	EarlierSpent int64    `json:"earlierSpentPaise"` // before Catalyst, already included above
+	Wedding      int64    `json:"weddingPaise"`      // the part of Spent linked to wedding expenses
 	// CardPayments is what was paid toward credit card bills in the period. The purchases it settles are already in Spent, so it is shown
 	// beside the flow and never added to any total.
 	CardPayments *Flow `json:"cardPayments,omitempty"`

@@ -47,7 +47,7 @@ func TestReadRoutes(t *testing.T) {
 			}
 			return w.Body.Bytes()
 		}
-		for _, p := range strings.Fields(`/accounts /alerts /budgets /cards /categories /copilot /copilot/nudges /copilot/wants /dashboard
+		for _, p := range strings.Fields(`/accounts /alerts /budgets /cards /categories /copilot /copilot/nudges /copilot/outlook?days=365 /wedding-links/totals /copilot/wants /dashboard
 			/dashboard/chats /dashboard/daily /dashboard/networth /debts /emis /emis/payoff /funds /insights /insights/patterns /jogger
 			/mandates /mandates/suggestions /portfolio /portfolio/income /profile /raw-transactions/unparsed /snapshots /stocks /summary
 			/transactions /vehicles /vehicles/suggestions /vendors /views`) {

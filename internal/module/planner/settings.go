@@ -27,6 +27,8 @@ type Settings struct {
 		Reception Event `bson:"reception" json:"reception"`
 	} `bson:"events" json:"events"`
 	TotalBudgetPaise int64 `bson:"totalBudgetPaise" json:"totalBudgetPaise"`
+	// What family is still to give towards the unpaid bills; lowered as it arrives.
+	FamilyContributionPaise int64 `bson:"familyContributionPaise" json:"familyContributionPaise"`
 }
 
 func (s store) getSettings(w http.ResponseWriter, r *http.Request, _ Person) error {
@@ -41,7 +43,7 @@ func (s store) getSettings(w http.ResponseWriter, r *http.Request, _ Person) err
 
 func settingsChange(in map[string]json.RawMessage) (change, error) {
 	c := newChange()
-	if err := c.add("", in, map[string]field{"coupleNames": text, "totalBudgetPaise": paise}); err != nil {
+	if err := c.add("", in, map[string]field{"coupleNames": text, "totalBudgetPaise": paise, "familyContributionPaise": paise}); err != nil {
 		return c, err
 	}
 	raw, sent := in["events"]

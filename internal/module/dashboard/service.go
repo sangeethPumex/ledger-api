@@ -43,6 +43,7 @@ type Service struct {
 	llm      Chatter
 	snaps    *snapshots.Service // daily rows; nil in tests
 	copilot  *copilot.Service   // deterministic safe-to-spend and purchase answers; nil in tests
+	wedding  copilot.WeddingSpend
 
 	sumMu sync.Mutex
 	sums  map[string]cachedSummary // 60 s dashboard summaries for the AI paths
@@ -362,6 +363,11 @@ func (s *Service) Get(ctx context.Context, r Range, key string, now time.Time) (
 		return nil, err
 	}
 
+	// Wedding payments linked to expenses are one-offs, not the usual rate of spending.
+	wedding := s.weddingByDay(ctx, since, today.AddDate(0, 0, 1))
+	for i := range recentDays {
+		recentDays[i].Sum = max(recentDays[i].Sum-wedding[recentDays[i].ID], 0)
+	}
 	var last30, monthSpent, todaySpent int64
 	todayKey, monthKey, from30 := today.Format("2006-01-02"), monthStart.Format("2006-01-02"), today.AddDate(0, 0, -29).Format("2006-01-02")
 	for _, d := range recentDays {
@@ -384,6 +390,9 @@ func (s *Service) Get(ctx context.Context, r Range, key string, now time.Time) (
 	cf.Vendors = topFlows(n.flows(flowDocs, "vendor"), 7, "Other", "spend")
 	cf.Daily = fillDays(periodDays, r, now)
 	cf.CardPayments = cardPay
+	for _, paise := range s.weddingByDay(ctx, r.From, r.To) {
+		cf.Wedding += paise
+	}
 
 	var cash int64
 	for _, a := range accs {

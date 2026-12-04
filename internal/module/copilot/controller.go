@@ -174,6 +174,7 @@ func RegisterRoutes(mux *http.ServeMux, c *Controller, auth func(http.Handler) h
 	mux.Handle("GET /copilot/nudges", h(c.Inbox))
 	mux.Handle("POST /copilot/nudges/{id}", h(c.SetNudge))
 	mux.Handle("PUT /copilot/mutes/{kind}", h(c.SetMute))
+	mux.Handle("GET /copilot/outlook", h(c.Outlook))
 	mux.Handle("GET /copilot/wants", h(c.Wants))
 	mux.Handle("POST /copilot/wants", h(c.CreateWant))
 	mux.Handle("PATCH /copilot/wants/{id}", h(c.SetWant))

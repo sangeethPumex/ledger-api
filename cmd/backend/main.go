@@ -46,6 +46,7 @@ import (
 	"ledger-backend/internal/module/vehicles"
 	"ledger-backend/internal/module/vendors"
 	"ledger-backend/internal/module/views"
+	"ledger-backend/internal/module/weddinglinks"
 	"ledger-backend/internal/nim"
 )
 
@@ -150,7 +151,10 @@ func main() {
 		api := build(ctx, db.For(pool, u.ID), u, chatLLM, parseLLM, store, plannerDB, plannerFiles, team, yahooURL)
 		members = append(members, member{u.Name, api})
 		own := http.NewServeMux()
-		own.Handle("GET /household", household(func() []member { return members }))
+		all := func() []member { return members }
+		own.Handle("GET /household", household(all))
+		own.Handle("GET /wedding-finance", weddingMoney(plannerDB, team, len(members)-1, all))
+		own.Handle("GET /wedding-links/amounts", weddingPaid(all))
 		own.Handle("/", api)
 		handlers[u.ID] = cwlog.Tag(u.Name, own)
 	}
@@ -233,6 +237,9 @@ func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client,
 	insSvc := insights.NewService(d)
 	copSvc := copilot.NewService(d, accSvc, cardSvc, profSvc, emiSvc, fundSvc, mandSvc, budSvc, catSvc, insSvc, snapSvc, jogSvc)
 	dashSvc.UseCopilot(copSvc)
+	linkSvc := weddinglinks.NewService(d)
+	dashSvc.UseWeddingSpend(linkSvc.ByDay)
+	copSvc.UseWeddingSpend(linkSvc.ByDay)
 	// Rules run every 15 minutes and whenever a parsed message lands.
 	go copSvc.Run(jobs, 15*time.Minute)
 	// One row per day (balances, holdings, net worth, spending): fills the past from the transactions, then keeps today's row live.
@@ -300,7 +307,8 @@ func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client,
 	vehicles.RegisterRoutes(mux, vehicles.NewController(vehSvc), auth)
 	purge.RegisterRoutes(mux, purge.NewController(purge.NewService(d)), auth)
 
-	planner.RegisterRoutes(mux, plannerDB, plannerFiles, plannerPerson(u), team, func(h http.Handler) http.Handler { return h }) // shared data, so not in this user's cache
+	planner.RegisterRoutes(mux, plannerDB, plannerFiles, plannerPerson(u), team, linkSvc.CleanUp) // shared data, so not in this user's cache
+	weddinglinks.RegisterRoutes(mux, linkSvc, func() { cache.Clear(); copSvc.Invalidate() }, auth)
 
 	return mux
 }
