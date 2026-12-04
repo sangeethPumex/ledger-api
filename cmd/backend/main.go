@@ -2,17 +2,23 @@ package main
 
 import (
 	"context"
+	"errors"
 	"github.com/jackc/pgx/v5"
 	"ledger-backend/internal/db"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/joho/godotenv"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"ledger-backend/internal/auth"
 	"ledger-backend/internal/cwlog"
 	"ledger-backend/internal/middleware"
 	"ledger-backend/internal/module/accounts"
@@ -28,6 +34,7 @@ import (
 	"ledger-backend/internal/module/funds"
 	"ledger-backend/internal/module/insights"
 	"ledger-backend/internal/module/mandates"
+	"ledger-backend/internal/module/planner"
 	"ledger-backend/internal/module/portfolio"
 	"ledger-backend/internal/module/profile"
 	"ledger-backend/internal/module/purge"
@@ -108,30 +115,58 @@ func main() {
 	store, err := vehicles.NewStore(ctx, os.Getenv("S3_BUCKET"))
 	check(err)
 
+	// The wedding planner still lives in MongoDB; without MONGODB_URI its pages answer 503.
+	plannerDB, err := openMongo(os.Getenv("MONGODB_URI"), envOr("MONGODB_DB", "wedding"))
+	check(err)
 	pool, err := db.Open(ctx, mustEnv("DATABASE_URL"), cwlog.Postgres())
 	check(err)
 	check(db.Migrate(ctx, pool))
 
-	// Every user gets their own services, caches and background jobs over the shared database; the API key picks which set answers.
-	// People are rows of ledger.users; one is on when api_key_hash is set. A change to that table needs a restart.
-	rows, err := pool.Query(ctx, `SELECT id, name, holder, parse_hint, api_key_hash FROM ledger.users WHERE api_key_hash IS NOT NULL ORDER BY id`)
+	// Every user gets their own services, caches and background jobs over the shared database; the session picks which set answers.
+	// People are rows of ledger.users, signing in through Neon Auth (see cmd/setlogin). A change to that table needs a restart.
+	sessions := auth.New(pool, mustEnv("NEON_AUTH_URL"))
+	rows, err := pool.Query(ctx, `SELECT id, name, holder, parse_hint, planner_id FROM ledger.users ORDER BY id`)
 	check(err)
 	users, err := pgx.CollectRows(rows, pgx.RowToStructByPos[user])
 	check(err)
 	if len(users) == 0 {
-		fatalf("no user can sign in: set api_key_hash on a row of ledger.users (see README)")
+		fatalf("ledger.users is empty (see README)")
 	}
-	var tenants []middleware.Tenant
+	team := make([]planner.Person, len(users))
+	for i, u := range users {
+		team[i] = plannerPerson(u)
+	}
+	var members []member
+	handlers := map[int64]http.Handler{}
 	for _, u := range users {
-		tenants = append(tenants, middleware.Tenant{KeyHash: u.KeyHash, Handler: cwlog.Tag(u.Name, build(ctx, db.For(pool, u.ID), u, chatLLM, parseLLM, store, yahooURL))})
+		api := build(ctx, db.For(pool, u.ID), u, chatLLM, parseLLM, store, plannerDB, team, yahooURL)
+		members = append(members, member{u.Name, api})
+		own := http.NewServeMux()
+		own.Handle("GET /household", household(func() []member { return members }))
+		own.Handle("/", api)
+		handlers[u.ID] = cwlog.Tag(u.Name, own)
 	}
 
 	// Every endpoint lives under /finance/api, e.g. /finance/api/transactions.
 	root := http.NewServeMux()
-	root.Handle("/finance/api/", http.StripPrefix("/finance/api", middleware.ByKey(tenants)))
+	root.Handle("/finance/api/", http.StripPrefix("/finance/api", middleware.BySession(sessions.UserID, handlers)))
+	root.HandleFunc("POST /finance/api/auth/login", sessions.Login)
+	root.HandleFunc("POST /finance/api/auth/logout", sessions.Logout)
 
 	log.Printf("listening on :%s for %d user(s)", port, len(users))
 	fatalf("%v", http.ListenAndServe(":"+port, cwlog.Requests(root)))
+}
+
+// openMongo returns nil without a uri. Connecting is lazy, so a sleeping or unreachable Mongo never stops the finance side.
+func openMongo(uri, name string) (*mongo.Database, error) {
+	if uri == "" {
+		return nil, nil
+	}
+	client, err := mongo.Connect(options.Client().ApplyURI(uri))
+	if err != nil {
+		return nil, errors.New("MONGODB_URI is not a valid connection string") // the parse error can echo the password
+	}
+	return client.Database(name), nil
 }
 
 // user is a row of ledger.users. Holder is the name on their bank accounts (so own-account moves read as transfers);
@@ -139,14 +174,23 @@ func main() {
 type user struct {
 	ID                      int64
 	Name, Holder, ParseHint string
-	KeyHash                 []byte
+	PlannerID               string // the id the planner stores for them
+}
+
+func plannerPerson(u user) planner.Person {
+	id, _ := bson.ObjectIDFromHex(u.PlannerID) // the column only holds 24 hex digits
+	name := u.Name
+	if name != "" {
+		name = strings.ToUpper(name[:1]) + name[1:]
+	}
+	return planner.Person{ID: id, Name: name}
 }
 
 // build wires every module over one user's rows and returns their API.
-func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client, store *vehicles.Store, yahooURL string) http.Handler {
+func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client, store *vehicles.Store, plannerDB *mongo.Database, team []planner.Person, yahooURL string) http.Handler {
 	// The slowest pages answer from memory for a short while. Any write through the API or a newly parsed transaction empties it.
 	cache := middleware.NewCache(45*time.Second, "/dashboard", "/dashboard/daily", "/dashboard/networth", "/insights", "/insights/patterns")
-	auth := cache.Wrap                                   // the key was checked by middleware.ByKey, before any cache is read
+	auth := cache.Wrap                                   // the session was checked by middleware.BySession, before any cache is read
 	jobs := cwlog.WithUser(context.Background(), u.Name) // labels the background jobs' log events
 	rawSvc := raw_transactions.NewService(d)
 	catSvc, err := categories.NewService(ctx, d)
@@ -247,6 +291,8 @@ func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client,
 	statements.RegisterRoutes(mux, statements.NewController(statements.NewService(d, accSvc, vendSvc, catSvc, u.Holder)), auth)
 	vehicles.RegisterRoutes(mux, vehicles.NewController(vehSvc), auth)
 	purge.RegisterRoutes(mux, purge.NewController(purge.NewService(d)), auth)
+
+	planner.RegisterRoutes(mux, d, plannerDB, plannerPerson(u), team, func(h http.Handler) http.Handler { return h }) // shared data, so not in this user's cache
 
 	return mux
 }

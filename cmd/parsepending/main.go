@@ -45,7 +45,7 @@ func main() {
 	ctx := context.Background()
 	pool, err := db.Open(ctx, os.Getenv("DATABASE_URL"))
 	check(err)
-	rows, err := pool.Query(ctx, `SELECT id, name, holder, parse_hint FROM ledger.users WHERE api_key_hash IS NOT NULL ORDER BY id`)
+	rows, err := pool.Query(ctx, `SELECT id, name, holder, parse_hint FROM ledger.users ORDER BY id`)
 	check(err)
 	type person struct {
 		ID                      int64

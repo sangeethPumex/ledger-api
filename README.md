@@ -16,7 +16,7 @@
 - **Tracks the whole picture.** Accounts, credit cards, EMIs and loans, mutual funds, stocks, mandates, debts, budgets and net-worth snapshots.
 - **Looks after you.** A copilot runs rules every 15 minutes and raises nudges. It also does price alerts, vehicle paper reminders and push notifications (Web Push).
 - **Answers questions.** The dashboard chat uses an LLM over your own data.
-- **One backend, one database, many people.** The `X-API-Key` header picks the user, and every query is limited to that user's rows.
+- **One backend, one database, many people.** The signed-in session picks the user, and every query is limited to that user's rows.
 
 ## Stack
 
@@ -71,19 +71,25 @@ Settings come from the environment, and a `.env` file in the working directory i
 
 ### People
 
-People are rows of `ledger.users`. The server creates the table on its first start (and exits, because nobody can sign in yet). Add a row, then restart; the same applies after any later change to the table.
+People are rows of `ledger.users`. The server creates the table on its first start (and exits, because it is empty). Add a row, restart (the same after any later change to the table), then give the person a password sign-in:
+
+```bash
+go run ./cmd/setlogin -user me -email me@example.com
+```
+
+Passwords and sessions are kept by Neon Auth (Better Auth) in schema `neon_auth`; enable it on the Neon branch. Sign-up is open there, but an account sees nothing until it is linked to a row here; turn sign-up off once everyone has an account. A session lasts 7 days.
 
 ```sql
-INSERT INTO ledger.users (name, holder, api_key_hash, ingest_key_hash)
-VALUES ('me', 'NAME ON BANK ACCOUNT',
-        sha256(convert_to('<web app key>', 'UTF8')),
-        sha256(convert_to('<phone ingest key>', 'UTF8')));
+INSERT INTO ledger.users (name, holder, ingest_key_hash)
+VALUES ('me', 'NAME ON BANK ACCOUNT', sha256(convert_to('<phone ingest key>', 'UTF8')));
 ```
 
 | Column | Meaning |
 |---|---|
-| `api_key_hash` | sha256 of the key the web app sends as `X-API-Key`. NULL switches the person off |
-| `ingest_key_hash` | sha256 of the key the phone sends to `ledger-api`. May be the same key |
+| `name` | The username to sign in with |
+| `auth_user_id` | Their Neon Auth account, set by `cmd/setlogin`. NULL means they cannot sign in |
+| `ingest_key_hash` | sha256 of the key the phone sends to `ledger-api` |
+| `planner_id` | The id the planner stores for them (paid by, assignee) |
 | `holder` | Name on their bank accounts, so moves between own accounts read as transfers |
 | `parse_hint` | Optional extra SMS-parsing rules for the LLM |
 
@@ -92,11 +98,13 @@ VALUES ('me', 'NAME ON BANK ACCOUNT',
 | Variable | Required | Meaning |
 |---|---|---|
 | `DATABASE_URL` | yes | Postgres connection string |
+| `NEON_AUTH_URL` | yes | The Neon Auth base URL of the same branch |
 | `PORT` | yes | HTTP port (the Dockerfile exposes 8081) |
 | `GEMINI_MIN_GAP_SECONDS` | no | Spacing between Gemini parse calls (default 6, decimals allowed). Lower it only if your Gemini rate limit allows |
 | `KRUTRIM_API_KEY` | no | parse messages with Krutrim (OpenAI-style) instead of Gemini; `KRUTRIM_MODEL` (default `Meta-Llama-3.3-70B-Instruct`) and `KRUTRIM_MIN_GAP_SECONDS` (default 6) tune it |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | yes | LLM used to parse messages into transactions and for dashboard chat |
 | `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` | for push | Generate with `go run ./cmd/vapidgen` |
+| `MONGODB_URI`, `MONGODB_DB` | for the planner | The wedding planner database (`MONGODB_DB` defaults to `wedding`). Without it the planner pages other than its dashboard answer 503 |
 | `S3_BUCKET`, `AWS_REGION` | for uploads | Without a bucket, file uploads answer 503 |
 | `CLOUDWATCH_LOG_GROUP`, `AWS_REGION` | no | Also send logs to this CloudWatch log group (see [Logging](#logging)) |
 | `YAHOO_CHART_URL` | no | Override the stock price source |
@@ -110,13 +118,14 @@ GEMINI_API_KEY=...
 GEMINI_MODEL=gemini-2.5-flash
 
 DATABASE_URL=postgres://<user>:<password>@<host>/<database>?sslmode=require
+NEON_AUTH_URL=https://<endpoint>.neonauth.<region>.aws.neon.tech/<database>/auth
 ```
 
 > Never commit real keys or passwords. If a secret has been shared or committed, rotate it.
 
 ## API
 
-All routes need the `X-API-Key` header, or the server answers `401`. The paths below are relative to `/finance/api`.
+`POST /auth/login` `{login, password}` (username or email) returns `{token}`; `POST /auth/logout` ends it. Every other route needs `Authorization: Bearer <token>`, or the server answers `401`. `GET /household` gives each person's totals. The paths below are relative to `/finance/api`.
 
 | Area | Routes |
 |---|---|
@@ -210,9 +219,9 @@ With the old `<NAME>_SECRET`, `<NAME>_MONGODB_URI`, `<NAME>_MONGODB_DB`, `<NAME>
 DATABASE_URL=postgres://... go run ./cmd/mongo2pg
 ```
 
-It only reads MongoDB, creates the users (each `<NAME>_SECRET` becomes both keys), fills the tables in one transaction and checks counts and money totals. Run it at cutover, after MongoDB stops receiving writes. Once the tables hold rows it needs `-replace`, which discards whatever was written to Postgres since.
+It only reads MongoDB, creates the users (each `<NAME>_SECRET` becomes the phone ingest key), fills the tables in one transaction and checks counts and money totals. Run it at cutover, after MongoDB stops receiving writes. Once the tables hold rows it needs `-replace`, which discards whatever was written to Postgres since.
 
 ## Related
 
-- `finance-frontend`: the Next.js app. It signs people in with a username and PIN, then calls this API with their key.
+- `finance-frontend`: the Next.js app. It signs people in with a username or email and a password, then calls this API with their session.
 - `ledger-api`: receives the SMS and writes raw messages for this service to parse.

@@ -1,7 +1,7 @@
 package middleware
 
 import (
-	"crypto/sha256"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -13,8 +13,8 @@ func TestCache(t *testing.T) {
 	calls, status := 0, 200
 	var during func()
 	c := NewCache(time.Minute, "/dashboard")
-	hash := sha256.Sum256([]byte("secret"))
-	h := ByKey([]Tenant{{hash[:], c.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	userOf := func(_ context.Context, token string) (int64, bool, error) { return 1, token == "secret", nil }
+	h := BySession(userOf, map[int64]http.Handler{1: c.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		if during != nil {
 			during()
@@ -22,10 +22,10 @@ func TestCache(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(strconv.Itoa(calls)))
-	}))}})
+	}))})
 	do := func(method, url, key string) (int, string) {
 		req := httptest.NewRequest(method, url, nil)
-		req.Header.Set("X-API-Key", key)
+		req.Header.Set("Authorization", "Bearer "+key)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, req)
 		return w.Code, w.Body.String()
@@ -40,7 +40,7 @@ func TestCache(t *testing.T) {
 	want("kept", "GET", "/dashboard", "1")
 	want("other query", "GET", "/dashboard?period=last", "2")
 	if code, body := do("GET", "/dashboard", "wrong"); code != 401 || body == "1" {
-		t.Errorf("a wrong key read the cache: %d %q", code, body)
+		t.Errorf("a wrong session read the cache: %d %q", code, body)
 	}
 	want("search post is a read", "POST", "/transactions/search", "3")
 	want("still kept", "GET", "/dashboard", "1")
