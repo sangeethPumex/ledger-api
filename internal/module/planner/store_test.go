@@ -47,10 +47,11 @@ func TestMongoRoutes(t *testing.T) {
 	mdb := client.Database("planner_it_" + bson.NewObjectID().Hex())
 	t.Cleanup(func() { _ = mdb.Drop(ctx); _ = client.Disconnect(ctx) })
 	me := Person{ID: bson.NewObjectID(), Name: "Boss"}
+	bucket := fakeFiles{}
 	call := func(method, path, body string, want int) string {
 		t.Helper()
 		mux := http.NewServeMux()
-		RegisterRoutes(mux, mdb, me, []Person{me}, func(h http.Handler) http.Handler { return h })
+		RegisterRoutes(mux, mdb, bucket, me, []Person{me}, func(h http.Handler) http.Handler { return h })
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, httptest.NewRequest(method, "/planner/"+path, strings.NewReader(body)))
 		if w.Code != want {
@@ -265,4 +266,126 @@ func TestMongoRoutes(t *testing.T) {
 	rows(1)
 	call("DELETE", split, "", 200)
 	rows(0)
+
+	// Hotels: one synced expense, rooms, one room per guest.
+	for _, coll := range []string{"expenses", "hotels", "categories"} {
+		if err := mdb.Collection(coll).Drop(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("categories", bson.M{"name": "Accommodation"})
+	var ho Hotel
+	into(call("POST", "hotels", `{"name":"Inn"}`, 201), &ho)
+	synced := func(want int64) (e Expense) {
+		t.Helper()
+		if n, err := mdb.Collection("expenses").CountDocuments(ctx, bson.M{"hotelId": ho.ID}); err != nil || n != want {
+			t.Fatal("hotel expenses", n, want, err)
+		}
+		if want > 0 {
+			if err := mdb.Collection("expenses").FindOne(ctx, bson.M{"hotelId": ho.ID}).Decode(&e); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return e
+	}
+	synced(0)
+	hp := "hotels/" + ho.ID.Hex()
+	call("PATCH", hp, `{"totalPaise":1000,"advancePaise":400,"checkIn":"2027-01-01"}`, 200)
+	if e := synced(1); e.PaidPaise != 400 || e.Status != "partially_paid" || e.CategoryID == nil || e.DueDate == nil || e.Item != "Hotel: Inn" {
+		t.Errorf("sync: %+v", e)
+	}
+	if _, err := mdb.Collection("expenses").UpdateOne(ctx, bson.M{"hotelId": ho.ID}, bson.M{"$set": bson.M{"paidPaise": 900}}); err != nil {
+		t.Fatal(err)
+	}
+	call("PATCH", hp, `{"totalPaise":900}`, 200)
+	if e := synced(1); e.PaidPaise != 900 || e.Status != "paid" || e.ActualPaise != 900 {
+		t.Errorf("resync: %+v", e)
+	}
+	call("POST", hp+"/rooms", `{"adults":-1}`, 400)
+	call("POST", hp+"/rooms", `{"type":"A","expiresOn":"2027-01-01"}`, 201)
+	into(call("POST", hp+"/rooms", `{"type":"B","occupantNames":["Ma"]}`, 201), &ho)
+	if len(ho.Rooms) != 2 || ho.RoomsBooked != 2 || ho.Rooms[0].Capacity != 2 || ho.Rooms[0].GuestIDs == nil {
+		t.Fatalf("rooms: %+v", ho)
+	}
+	roomA, roomB := hp+"/rooms/"+ho.Rooms[0].ID.Hex(), hp+"/rooms/"+ho.Rooms[1].ID.Hex()
+	has(call("PATCH", roomB, `{"label":"101","expiresOn":null}`, 200), `"type":"B"`, `"label":"101"`, `"occupantNames":["Ma"]`)
+	guest := bson.NewObjectID().Hex()
+	call("POST", roomA+"/assign", `{"guestIds":["`+guest+`"]}`, 200)
+	into(call("POST", roomB+"/assign", `{"guestIds":["`+guest+`","`+guest+`"]}`, 200), &ho)
+	if len(ho.Rooms[0].GuestIDs) != 0 || len(ho.Rooms[1].GuestIDs) != 1 {
+		t.Errorf("assign: %+v", ho.Rooms)
+	}
+	call("POST", roomB+"/assign", `{}`, 400)
+	call("POST", hp+"/rooms/"+bson.NewObjectID().Hex()+"/assign", `{"guestIds":[]}`, 404)
+	call("DELETE", roomA, "", 200)
+	call("DELETE", roomA, "", 404)
+	has(call("GET", "dashboard", "", 200), `"hotels":{"guestsAssigned":1,"guestsNeedingRooms":1,"hotels":1,"roomsBooked":2,"unassignedGuests":1}`)
+	call("DELETE", hp, "", 200)
+	paid := synced(1)
+
+	// Receipts: signed upload, record, link, unlink with the expense, delete with the file.
+	call("POST", "receipts/upload-url", `{"fileName":"a.exe","mimeType":"application/x-msdownload","sizeBytes":1}`, 400)
+	call("POST", "receipts/upload-url", `{"fileName":"a.pdf","mimeType":"application/pdf","sizeBytes":99999999}`, 400)
+	var up struct{ S3Key string }
+	into(call("POST", "receipts/upload-url", `{"fileName":"../my bill.pdf","mimeType":"application/pdf","sizeBytes":5}`, 200), &up)
+	if !strings.HasPrefix(up.S3Key, "receipts/") || !strings.HasSuffix(up.S3Key, "-.._my_bill.pdf") {
+		t.Error(up.S3Key)
+	}
+	record := `{"s3Key":"` + up.S3Key + `","fileName":"bill.pdf","expenseId":"` + paid.ID.Hex() + `"}`
+	call("POST", "receipts", record, 400) // not uploaded yet
+	bucket[up.S3Key] = true
+	var rec Receipt
+	into(call("POST", "receipts", record, 201), &rec)
+	call("POST", "receipts", record, 409)
+	linked := func(want int64) {
+		t.Helper()
+		if n, err := mdb.Collection("expenses").CountDocuments(ctx, bson.M{"receiptIds": rec.ID}); err != nil || n != want {
+			t.Error("linked", n, want, err)
+		}
+	}
+	linked(1)
+	if rec.SizeBytes != 5 || rec.MimeType != "application/pdf" || rec.CreatedAt.IsZero() {
+		t.Errorf("receipt: %+v", rec)
+	}
+	rp := "receipts/" + rec.ID.Hex()
+	call("PATCH", rp, `{"expenseId":"`+bson.NewObjectID().Hex()+`"}`, 404)
+	has(call("PATCH", rp, `{"expenseId":null}`, 200), `"expenseId":null`)
+	linked(0)
+	call("PATCH", rp, `{"expenseId":"`+paid.ID.Hex()+`"}`, 200)
+	linked(1)
+	call("DELETE", "expenses/"+paid.ID.Hex(), "", 200)
+	has(call("GET", rp, "", 200), `"expenseId":null`)
+	has(call("GET", rp+"/view-url", "", 200), `"url":"view:`+up.S3Key)
+	call("DELETE", rp, "", 200)
+	if bucket[up.S3Key] {
+		t.Error("file kept")
+	}
+	call("GET", rp, "", 404)
+
+	// Inspiration and export.
+	has(call("POST", "inspo", `{"title":"Mandap","tags":[" Decor","decor",""]}`, 201), `"tags":["decor"]`, `"event":null`)
+	call("POST", "inspo", `{"title":"x","event":"both"}`, 400)
+	call("POST", "inspo/preview", `{"url":"file:///etc/passwd"}`, 400)
+	has(call("POST", "inspo/preview", `{"url":"http://127.0.0.1:1/"}`, 200), `"title":""`)
+	has(call("GET", "export?format=csv", "", 200), "# Inspiration", "Mandap,,decor", "# Hotels")
+	if x := call("GET", "export", "", 200); !strings.HasPrefix(x, "PK") {
+		t.Error("not a workbook")
+	}
+	call("GET", "export?format=pdf", "", 400)
+}
+
+type fakeFiles map[string]bool
+
+func (f fakeFiles) UploadURL(_ context.Context, key, _ string, _ int64) (string, error) {
+	return "put:" + key, nil
+}
+func (f fakeFiles) ViewURL(_ context.Context, key string) (string, error) { return "view:" + key, nil }
+func (f fakeFiles) Head(_ context.Context, key string) (int64, string, bool, error) {
+	return 5, "application/pdf", f[key], nil
+}
+func (f fakeFiles) Delete(_ context.Context, keys ...string) error {
+	for _, k := range keys {
+		delete(f, k)
+	}
+	return nil
 }

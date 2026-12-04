@@ -106,6 +106,7 @@ VALUES ('me', 'NAME ON BANK ACCOUNT', sha256(convert_to('<phone ingest key>', 'U
 | `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` | for push | Generate with `go run ./cmd/vapidgen` |
 | `MONGODB_URI`, `MONGODB_DB` | for the planner | The wedding planner database (`MONGODB_DB` defaults to `wedding`). Without it the planner pages other than its dashboard answer 503 |
 | `S3_BUCKET`, `AWS_REGION` | for uploads | Without a bucket, file uploads answer 503 |
+| `S3_BUCKET_WEDDING` | for wedding receipts | Bucket the receipts upload to straight from the browser, so it needs a CORS rule allowing `PUT` from the frontend's origin. The server's AWS identity needs get, put and delete on `receipts/*` |
 | `CLOUDWATCH_LOG_GROUP`, `AWS_REGION` | no | Also send logs to this CloudWatch log group (see [Logging](#logging)) |
 | `YAHOO_CHART_URL` | no | Override the stock price source |
 | `INFLATION_PCT` | no | Inflation used in projections |

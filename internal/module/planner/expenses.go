@@ -108,6 +108,11 @@ func (s store) expenses() resource[Expense] {
 		defaults: bson.M{"event": "wedding", "status": "planned", "kind": "expense", "notes": "",
 			"estimatedPaise": 0, "actualPaise": 0, "advancePaise": 0, "paidPaise": 0, "receivedPaise": 0},
 		prepare: derive,
+		// Receipts outlive the expense; they go back to the unlinked list.
+		beforeDelete: func(ctx context.Context, id bson.ObjectID) error {
+			_, err := s.db.Collection("receipts").UpdateMany(ctx, bson.M{"expenseId": id}, bson.M{"$unset": bson.M{"expenseId": 1}})
+			return err
+		},
 		finish: func(_ context.Context, rows []Expense) error {
 			for i := range rows {
 				rows[i].BalancePaise = rows[i].balance()

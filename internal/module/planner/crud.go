@@ -23,6 +23,7 @@ type resource[T any] struct {
 	prepare              func(c change, old bson.M) error           // derived values; old is empty on create
 	finish               func(context.Context, []T) error           // computed values on the way out
 	beforeDelete         func(context.Context, bson.ObjectID) error // refuses, or cleans up references
+	saved                func(context.Context, T) error             // brings other collections in step after a write
 }
 
 func (r resource[T]) routes(m map[string]handler) {
@@ -51,6 +52,11 @@ func (r resource[T]) reply(w http.ResponseWriter, req *http.Request, status int,
 		return r.notFound()
 	} else if err != nil {
 		return err
+	}
+	if r.saved != nil && req.Method != http.MethodGet {
+		if err := r.saved(req.Context(), out[0]); err != nil {
+			return err
+		}
 	}
 	if err := r.done(req.Context(), out); err != nil {
 		return err

@@ -3,7 +3,9 @@ package vehicles
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -50,4 +52,40 @@ func (s *Store) Delete(ctx context.Context, keys ...string) error {
 		}
 	}
 	return nil
+}
+
+// The wedding receipts are the other kind of file: the browser moves those directly, through short-lived signed URLs.
+const urlLife = 15 * time.Minute
+
+// UploadURL signs a PUT of exactly this type and size.
+func (s *Store) UploadURL(ctx context.Context, key, ctype string, size int64) (string, error) {
+	req, err := s3.NewPresignClient(s.c, s3.WithPresignExpires(urlLife), s3.WithPresignClientFromClientOptions(func(o *s3.Options) {
+		// The default signs a checksum of an empty body, which a real upload then fails.
+		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+	})).PresignPutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key), ContentType: aws.String(ctype), ContentLength: aws.Int64(size)})
+	if err != nil {
+		return "", err
+	}
+	return req.URL, nil
+}
+
+func (s *Store) ViewURL(ctx context.Context, key string) (string, error) {
+	req, err := s3.NewPresignClient(s.c, s3.WithPresignExpires(urlLife)).PresignGetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)})
+	if err != nil {
+		return "", err
+	}
+	return req.URL, nil
+}
+
+// Head reports an uploaded object; found is false when there is none.
+func (s *Store) Head(ctx context.Context, key string) (int64, string, bool, error) {
+	o, err := s.c.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)})
+	var missing *types.NotFound
+	if errors.As(err, &missing) {
+		return 0, "", false, nil
+	}
+	if err != nil {
+		return 0, "", false, err
+	}
+	return aws.ToInt64(o.ContentLength), aws.ToString(o.ContentType), true, nil
 }

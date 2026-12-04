@@ -7,10 +7,10 @@ import (
 )
 
 // RegisterRoutes serves the planner. mdb may be nil (no MONGODB_URI): the Mongo routes then answer 503.
-// me is the signed-in user and team everyone they can pick.
-func RegisterRoutes(mux *http.ServeMux, mdb *mongo.Database, me Person, team []Person, auth func(http.Handler) http.Handler) {
+// me is the signed-in user and team everyone they can pick. files may be nil: uploading and viewing receipts then answer 503.
+func RegisterRoutes(mux *http.ServeMux, mdb *mongo.Database, files Files, me Person, team []Person, auth func(http.Handler) http.Handler) {
 	s := store{mdb, me, team}
-	t, g, sh, sp := s.tasks(), s.guests(), s.shopping(), s.splits()
+	t, g, sh, sp, h, rc := s.tasks(), s.guests(), s.shopping(), s.splits(), s.hotels(), s.receipts(files)
 	routes := map[string]handler{
 		"GET /planner/dashboard":            s.dashboard,
 		"GET /planner/me/team":              s.listTeam,
@@ -25,6 +25,16 @@ func RegisterRoutes(mux *http.ServeMux, mdb *mongo.Database, me Person, team []P
 		"POST /planner/shopping/{id}/convert-to-expense":       sh.convert,
 		"POST /planner/splits/{id}/repayments":                 sp.repay,
 		"DELETE /planner/splits/{id}/repayments/{repaymentId}": sp.unrepay,
+
+		"POST /planner/hotels/{id}/rooms":                 h.addRoom,
+		"PATCH /planner/hotels/{id}/rooms/{roomId}":       h.updateRoom,
+		"DELETE /planner/hotels/{id}/rooms/{roomId}":      h.removeRoom,
+		"POST /planner/hotels/{id}/rooms/{roomId}/assign": h.assign,
+
+		"POST /planner/receipts/upload-url":   rc.uploadURL,
+		"GET /planner/receipts/{id}/view-url": rc.viewURL,
+		"POST /planner/inspo/preview":         s.preview,
+		"GET /planner/export":                 s.export,
 	}
 	s.categories().routes(routes)
 	s.expenses().routes(routes)
@@ -34,6 +44,11 @@ func RegisterRoutes(mux *http.ServeMux, mdb *mongo.Database, me Person, team []P
 	s.gifts().routes(routes)
 	sh.routes(routes)
 	sp.routes(routes)
+	h.routes(routes)
+	s.inspo().routes(routes)
+	rc.routes(routes)
+	// Receipts are made and removed together with their file.
+	routes["POST /planner/receipts"], routes["DELETE /planner/receipts/{id}"] = rc.record, rc.delete
 	for pattern, h := range routes {
 		mux.Handle(pattern, auth(s.serve(h)))
 	}

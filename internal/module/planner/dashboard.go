@@ -25,13 +25,6 @@ type guestStats struct {
 	HeadcountInvited   int64 `json:"headcountInvited"`
 }
 
-type hotel struct {
-	RoomsBooked int `bson:"roomsBooked"`
-	Rooms       []struct {
-		GuestIDs []bson.ObjectID `bson:"guestIds"`
-	} `bson:"rooms"`
-}
-
 type spend struct {
 	ActualPaise int64 `json:"actualPaise"`
 	PaidPaise   int64 `json:"paidPaise"`
@@ -82,7 +75,7 @@ func (s store) dashboard(w http.ResponseWriter, r *http.Request, _ Person) error
 		vendors  []Vendor
 		todo     []Task
 		guests   []Guest
-		hotels   []hotel
+		hotels   []Hotel
 		shopping []ShoppingItem
 		gifts    []Gift
 	)
@@ -217,7 +210,7 @@ func (s store) dashboard(w http.ResponseWriter, r *http.Request, _ Person) error
 	assigned := map[bson.ObjectID]bool{}
 	rooms := 0
 	for _, h := range hotels {
-		rooms += max(h.RoomsBooked, len(h.Rooms))
+		rooms += max(int(h.RoomsBooked), len(h.Rooms))
 		for _, room := range h.Rooms {
 			for _, id := range room.GuestIDs {
 				assigned[id] = true

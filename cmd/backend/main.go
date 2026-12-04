@@ -115,6 +115,14 @@ func main() {
 	store, err := vehicles.NewStore(ctx, os.Getenv("S3_BUCKET"))
 	check(err)
 
+	// Wedding receipts have their own bucket; without it they can be listed but not uploaded or viewed.
+	receipts, err := vehicles.NewStore(ctx, os.Getenv("S3_BUCKET_WEDDING"))
+	check(err)
+	var plannerFiles planner.Files // stays a true nil without a bucket
+	if receipts != nil {
+		plannerFiles = receipts
+	}
+
 	// The wedding planner still lives in MongoDB; without MONGODB_URI its pages answer 503.
 	plannerDB, err := openMongo(os.Getenv("MONGODB_URI"), envOr("MONGODB_DB", "wedding"))
 	check(err)
@@ -139,7 +147,7 @@ func main() {
 	var members []member
 	handlers := map[int64]http.Handler{}
 	for _, u := range users {
-		api := build(ctx, db.For(pool, u.ID), u, chatLLM, parseLLM, store, plannerDB, team, yahooURL)
+		api := build(ctx, db.For(pool, u.ID), u, chatLLM, parseLLM, store, plannerDB, plannerFiles, team, yahooURL)
 		members = append(members, member{u.Name, api})
 		own := http.NewServeMux()
 		own.Handle("GET /household", household(func() []member { return members }))
@@ -187,7 +195,7 @@ func plannerPerson(u user) planner.Person {
 }
 
 // build wires every module over one user's rows and returns their API.
-func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client, store *vehicles.Store, plannerDB *mongo.Database, team []planner.Person, yahooURL string) http.Handler {
+func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client, store *vehicles.Store, plannerDB *mongo.Database, plannerFiles planner.Files, team []planner.Person, yahooURL string) http.Handler {
 	// The slowest pages answer from memory for a short while. Any write through the API or a newly parsed transaction empties it.
 	cache := middleware.NewCache(45*time.Second, "/dashboard", "/dashboard/daily", "/dashboard/networth", "/insights", "/insights/patterns")
 	auth := cache.Wrap                                   // the session was checked by middleware.BySession, before any cache is read
@@ -292,7 +300,7 @@ func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client,
 	vehicles.RegisterRoutes(mux, vehicles.NewController(vehSvc), auth)
 	purge.RegisterRoutes(mux, purge.NewController(purge.NewService(d)), auth)
 
-	planner.RegisterRoutes(mux, plannerDB, plannerPerson(u), team, func(h http.Handler) http.Handler { return h }) // shared data, so not in this user's cache
+	planner.RegisterRoutes(mux, plannerDB, plannerFiles, plannerPerson(u), team, func(h http.Handler) http.Handler { return h }) // shared data, so not in this user's cache
 
 	return mux
 }

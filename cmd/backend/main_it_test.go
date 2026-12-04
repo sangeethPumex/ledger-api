@@ -37,7 +37,7 @@ func TestReadRoutes(t *testing.T) {
 	}
 	llm := nim.New("http://127.0.0.1:1", "none", "none")
 	for _, d := range handles {
-		h := build(ctx, d, user{ID: d.UserID, Name: "smoke", Holder: "TEST"}, llm, llm, nil, nil, nil, "http://127.0.0.1:1")
+		h := build(ctx, d, user{ID: d.UserID, Name: "smoke", Holder: "TEST"}, llm, llm, nil, nil, nil, nil, "http://127.0.0.1:1")
 		get := func(path string) []byte {
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
