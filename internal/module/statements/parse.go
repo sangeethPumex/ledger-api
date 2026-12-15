@@ -40,7 +40,7 @@ func formatsFor(bank string) []format {
 	case strings.Contains(b, "union"):
 		return []format{{"Union Bank", "-raw", parseUnion}}
 	case strings.Contains(b, "federal"):
-		return []format{{"Federal Bank", "-raw", parseFederal}}
+		return []format{{"Federal Bank", "-raw", parseFederal}, {"Federal Bank net banking", "-raw", parseFederalNet}}
 	}
 	return nil
 }
@@ -58,13 +58,18 @@ var (
 	hdfcNetStart = regexp.MustCompile(`^(\d{2}/\d{2}/\d{2}) (.*)$`)
 
 	kotakStart = regexp.MustCompile(`^\d+ (\d{2} \w{3} \d{4}) (.*)$`)
-	kotakTail  = regexp.MustCompile(`^(.*?)\s*(UPI-\d{12})\s+([\d,]+\.\d\d)\s+([\d,]+\.\d\d)\s*$`)
+	kotakTail  = regexp.MustCompile(`^(.*?)\s*(UPI-\d{12})?(?:^|\s)([\d,]+\.\d\d)\s+([\d,]+\.\d\d)\s*$`) // the UPI ref is absent on fees and adjustments
 	kotakOpen  = regexp.MustCompile(`Opening Balance[ -]+([\d,]+\.\d\d)`)
 
 	// Federal: a "03-NOV-2026 03-NOV-2026" line, a time line, the narration, and "D|C amount balance" ending the last narration line.
 	fedStart = regexp.MustCompile(`^(\d{2}-[A-Za-z]{3}-\d{4})\s+\d{2}-[A-Za-z]{3}-\d{4}$`)
 	fedTime  = regexp.MustCompile(`^\d{1,2}:\d{2}:\d{2} [AP]M$`)
 	fedTail  = regexp.MustCompile(`^(.*?)(?:^|\s)([DC])\s+([\d,]+(?:\.\d+)?)\s+([\d,]+(?:\.\d+)?)$`)
+
+	// Federal net banking: "DD-MON-YYYY DD-MON-YYYY narration", wrapped narration, then "TYPE S<id> amount balance Cr" ending the row.
+	fedNetStart = regexp.MustCompile(`^(\d{2}-[A-Za-z]{3}-\d{4}) \d{2}-[A-Za-z]{3}-\d{4}(?: (.*))?$`)
+	fedNetTail  = regexp.MustCompile(`^(?:(.*?) )?[A-Z]+ S\d+ ([\d,]+\.\d\d) ([\d,]+\.\d\d) Cr$`)
+	fedNetOpen  = regexp.MustCompile(`Opening Balance ([\d,]+\.\d\d) Cr`)
 
 	unionStart   = regexp.MustCompile(`^\d{2}-\d{2}-\d{4} .*\((?:Cr|Dr)\)`)
 	unionRow     = regexp.MustCompile(`^(\d{2}-\d{2}-\d{4}) (\S+) (.+) ([\d,]+\.?\d*)\((Cr|Dr)\) ([\d,]+\.?\d*)\((?:Cr|Dr)\)$`)
@@ -303,7 +308,7 @@ scan:
 			if err != nil {
 				return nil, err
 			}
-			r.Text = strings.TrimSpace(strings.Join(append(narration, t[1]), " ")) + " " + t[2]
+			r.Text = strings.Join(strings.Fields(strings.Join(append(narration, t[1], t[2]), " ")), " ")
 			rows, narration = append(rows, r), nil
 		} else if l != "" {
 			narration = append(narration, l)
@@ -460,6 +465,57 @@ func parseFederal(body, holder string) ([]Row, error) {
 		if r.Credit != marks[i] {
 			return nil, fmt.Errorf("the debit/credit mark disagrees with the balance at %s: the file was not read correctly", r.Date.Format("02-01-2006"))
 		}
+	}
+	for i := range rows {
+		classifyFederal(&rows[i], holder)
+	}
+	return rows, nil
+}
+
+// parseFederalNet reads the net-banking statement, which has no D/C column: direction comes from the running balance.
+func parseFederalNet(body, holder string) ([]Row, error) {
+	open, err := opening(fedNetOpen, body)
+	if err != nil {
+		return nil, err
+	}
+	var rows []Row
+	var cur *Row
+	var text string
+	for _, l := range lines(body) {
+		l = strings.TrimSpace(l)
+		if strings.HasPrefix(l, "GRAND TOTAL") {
+			break
+		}
+		if m := fedNetStart.FindStringSubmatch(l); m != nil {
+			if cur != nil {
+				return nil, fmt.Errorf("the row dated %s has no amount", cur.Date.Format("02-01-2006"))
+			}
+			d, err := date("02-Jan-2006", strings.Title(strings.ToLower(m[1])))
+			if err != nil {
+				return nil, err
+			}
+			cur, text, l = &Row{Date: d}, "", m[2]
+		} else if cur == nil || strings.HasPrefix(l, "Page ") || strings.HasPrefix(l, "The Federal Bank") || strings.HasPrefix(l, "Ph:") {
+			continue
+		}
+		if t := fedNetTail.FindStringSubmatch(l); t != nil {
+			if cur.Paise, err = paise(t[2]); err != nil {
+				return nil, err
+			}
+			if cur.balance, err = paise(t[3]); err != nil {
+				return nil, err
+			}
+			cur.Text = text + t[1]
+			rows, cur = append(rows, *cur), nil
+			continue
+		}
+		text += l // narration wraps mid-token, so no space is added
+	}
+	if cur != nil {
+		return nil, fmt.Errorf("the row dated %s has no amount", cur.Date.Format("02-01-2006"))
+	}
+	if err := chain(rows, open); err != nil {
+		return nil, err
 	}
 	for i := range rows {
 		classifyFederal(&rows[i], holder)
