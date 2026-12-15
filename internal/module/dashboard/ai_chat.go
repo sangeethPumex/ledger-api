@@ -80,7 +80,7 @@ type chatDoc struct {
 // appLinks are the pages an answer may point to. Anything else the model invents is dropped.
 var appLinks = map[string]bool{
 	"/": true, "/copilot": true, "/insights": true, "/accounts": true, "/transactions": true, "/budgets": true, "/cards": true, "/mandates": true,
-	"/emis": true, "/owed": true, "/funds": true, "/stocks": true, "/categories": true, "/vendors": true, "/profile": true,
+	"/emis": true, "/wedding": true, "/wedding-money": true, "/wedding/expenses": true, "/wedding/splits": true, "/wedding/vendors": true, "/wedding/shopping": true, "/wedding/guests": true, "/wedding/hotels": true, "/wedding/gifts": true, "/wedding/checklist": true, "/owed": true, "/funds": true, "/stocks": true, "/categories": true, "/vendors": true, "/profile": true,
 }
 
 func clip(s string, n int) string {
@@ -208,22 +208,23 @@ const repairPrompt = "Your last reply was not valid JSON. Reply again with only 
 
 const maxToolRounds = 4
 
-// answer runs the tool-calling loop. The last round offers no tools, so the model must answer with what it has.
-func (s *Service) answer(ctx context.Context, system string, hist []nim.Message, now time.Time) (*Answer, error) {
+// Ask runs the tool-calling loop for any chat: the caller brings the tools and the function that runs them. The last round offers no tools,
+// so the model must answer with what it has.
+func Ask(ctx context.Context, llm Chatter, system string, hist []nim.Message, tools []nim.Tool, run func(context.Context, nim.ToolCall) string) (*Answer, error) {
 	msgs := hist
 	for round := 0; ; round++ {
-		tools := aiTools
+		offered := tools
 		if round == maxToolRounds {
-			tools = nil
+			offered = nil
 		}
-		m, err := s.llm.Complete(ctx, system, msgs, tools)
+		m, err := llm.Complete(ctx, system, msgs, offered)
 		if err != nil {
 			return nil, err
 		}
-		if len(m.ToolCalls) == 0 || tools == nil {
+		if len(m.ToolCalls) == 0 || offered == nil {
 			// Malformed JSON gets one repair turn (no tools); a second failure falls back to salvaging what parses.
 			if !validJSON(m.Content) && m.Content != "" {
-				fix, err := s.llm.Complete(ctx, system, append(msgs, m, nim.Message{Role: "user", Content: repairPrompt}), nil)
+				fix, err := llm.Complete(ctx, system, append(msgs, m, nim.Message{Role: "user", Content: repairPrompt}), nil)
 				if err == nil && validJSON(fix.Content) {
 					m = fix
 				}
@@ -234,11 +235,15 @@ func (s *Service) answer(ctx context.Context, system string, hist []nim.Message,
 		for i, tc := range m.ToolCalls {
 			out := `{"error":"too many tool calls at once"}`
 			if i < maxToolCalls {
-				out = s.runTool(ctx, tc, now)
+				out = run(ctx, tc)
 			}
 			msgs = append(msgs, nim.Message{Role: "tool", ToolCallID: tc.ID, Content: out})
 		}
 	}
+}
+
+func (s *Service) answer(ctx context.Context, system string, hist []nim.Message, now time.Time) (*Answer, error) {
+	return Ask(ctx, s.llm, system, hist, aiTools, func(ctx context.Context, tc nim.ToolCall) string { return s.runTool(ctx, tc, now) })
 }
 
 const summaryTTL = 60 * time.Second

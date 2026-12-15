@@ -17,27 +17,27 @@ func (s *Service) Tool(ctx context.Context, name string, amountRupees float64, d
 	in := CheckInput{AmountPaise: int64(amountRupees*100 + 0.5), Date: date}
 	switch name {
 	case "safe_to_spend":
-		return rupeeView(st.SafeNow())
+		return RupeeView(st.SafeNow())
 	case "upcoming_money":
 		if days < 1 || days > 90 {
 			days = 7
 		}
-		return rupeeView(st.WeekAhead(days))
+		return RupeeView(st.WeekAhead(days))
 	case "purchase_check", "delay_scenarios":
 		if msg := in.Validate(); msg != "" {
 			return nil, errors.New(msg)
 		}
 		c := st.Check(in)
 		if name == "delay_scenarios" {
-			return rupeeView(map[string]any{"amountPaise": c.AmountPaise, "scenarios": c.Scenarios})
+			return RupeeView(map[string]any{"amountPaise": c.AmountPaise, "scenarios": c.Scenarios})
 		}
-		return rupeeView(c)
+		return RupeeView(c)
 	}
 	return nil, errors.New("unknown tool")
 }
 
-// rupeeView turns the API's paise fields into rupees, renaming them, because everything the model reads is in rupees.
-func rupeeView(v any) (any, error) {
+// RupeeView turns the API's paise fields into rupees, renaming them, because everything the model reads is in rupees.
+func RupeeView(v any) (any, error) {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return nil, err

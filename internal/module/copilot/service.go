@@ -339,7 +339,6 @@ type Overview struct {
 	Habits        Habits         `json:"habits"`
 	Confidence    Confidence     `json:"confidence"`
 	CardAdvice    []Advice       `json:"cardAdvice"`
-	Subscriptions []Subscription `json:"subscriptions"`
 	Top           *Nudge         `json:"top,omitempty"` // the one current nudge
 	OwedPaise     int64          `json:"owedPaise"`
 }
@@ -349,7 +348,7 @@ func (s *Service) Overview(ctx context.Context, now time.Time) (*Overview, error
 	if err != nil {
 		return nil, err
 	}
-	o := &Overview{Safe: st.SafeNow(), Runway: st.Runway(), Week: st.WeekAhead(7), Habits: st.Habits(), Confidence: st.Confidence(), CardAdvice: st.CardAdvice(), Subscriptions: st.Subscriptions(), OwedPaise: st.Owed}
+	o := &Overview{Safe: st.SafeNow(), Runway: st.Runway(), Week: st.WeekAhead(7), Habits: st.Habits(), Confidence: st.Confidence(), CardAdvice: st.CardAdvice(), OwedPaise: st.Owed}
 	active, err := s.active(ctx, now, 1)
 	if err != nil {
 		return nil, err

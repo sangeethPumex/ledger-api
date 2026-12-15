@@ -155,6 +155,7 @@ func main() {
 		own.Handle("GET /household", household(all))
 		own.Handle("GET /wedding-finance", weddingMoney(plannerDB, team, len(members)-1, all))
 		own.Handle("GET /wedding-links/amounts", weddingPaid(all))
+		own.Handle("POST /planner/ai/chat", weddingChat(chatLLM, own))
 		own.Handle("/", api)
 		handlers[u.ID] = cwlog.Tag(u.Name, own)
 	}

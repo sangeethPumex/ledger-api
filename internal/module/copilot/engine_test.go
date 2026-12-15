@@ -316,10 +316,6 @@ func TestPriceAndRenewalRules(t *testing.T) {
 	if !strings.Contains(found["price"], "Netflix went up 30%") || !strings.Contains(found["renewal"], "Insurance") {
 		t.Fatalf("found = %v", found)
 	}
-	subs := st.Subscriptions()
-	if len(subs) != 2 || subs[0].RaisedPaise != rupee(150) || subs[0].YearlyPaise != 0 {
-		t.Fatalf("subs = %+v", subs)
-	}
 }
 
 func TestWantRules(t *testing.T) {
@@ -373,7 +369,7 @@ func TestWantInputRejectsScriptLinks(t *testing.T) {
 }
 
 func TestRupeeViewConvertsPaise(t *testing.T) {
-	v, err := rupeeView(Safe{TodayPaise: 123_400, Committed: []Event{{Name: "Rent", Paise: -500}}})
+	v, err := RupeeView(Safe{TodayPaise: 123_400, Committed: []Event{{Name: "Rent", Paise: -500}}})
 	if err != nil {
 		t.Fatal(err)
 	}

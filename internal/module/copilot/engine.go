@@ -921,32 +921,6 @@ func ordinal(n int) string {
 	return strconv.Itoa(n) + suffix
 }
 
-// Subscription is a recurring charge in runway terms.
-type Subscription struct {
-	Name        string  `json:"name"`
-	Cadence     string  `json:"cadence"`
-	AmountPaise int64   `json:"amountPaise"`
-	YearlyPaise int64   `json:"yearlyPaise"`
-	RunwayMonth float64 `json:"runwayDaysPerMonth"`    // what cancelling gives back each month
-	RaisedPaise int64   `json:"raisedPaise,omitempty"` // how far the latest charge is above the usual one
-	DaysUntil   int     `json:"daysUntil"`
-}
-
-func (st *State) Subscriptions() []Subscription {
-	out := []Subscription{}
-	for _, r := range st.Recurring {
-		if r.Status != "active" {
-			continue
-		}
-		s := Subscription{Name: r.Name, Cadence: r.Cadence, AmountPaise: r.AmountPaise, YearlyPaise: r.MonthlyPaise * 12, RunwayMonth: st.RunwayDays(r.MonthlyPaise), DaysUntil: r.DaysUntil}
-		if raised(r) {
-			s.RaisedPaise = r.LastPaise - r.AmountPaise
-		}
-		out = append(out, s)
-	}
-	return out
-}
-
 func raised(r insights.Recurring) bool {
 	return r.Count >= 3 && float64(r.LastPaise) >= 1.1*float64(r.AmountPaise)
 }
