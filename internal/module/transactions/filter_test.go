@@ -48,3 +48,16 @@ func TestParseFilterStatus(t *testing.T) {
 		t.Error("unknown status accepted")
 	}
 }
+
+func TestParseFilterVendorKeys(t *testing.T) {
+	f, msg := ParseFilter(url.Values{"vendor_keys": {"transasia,-"}, "vendor_id": {"0123456789abcdef01234567"}})
+	if msg != "" || len(f.VendorKeys) != 2 || f.VendorKeys[0] != "transasia" || f.VendorKeys[1] != "" || f.VendorID == nil {
+		t.Fatalf("filter = %+v, %q; want the keys with - as the blank key", f, msg)
+	}
+	if where, _ := f.Where(1); !strings.Contains(where, "vendor_key(raw_vendor, upi_id) = ANY") || !strings.Contains(where, "vendor_id IS NULL") {
+		t.Errorf("where = %s", where)
+	}
+	if _, msg := ParseFilter(url.Values{"vendor_keys": {strings.Repeat("a,", 50) + "a"}}); msg == "" {
+		t.Error("51 keys were accepted")
+	}
+}

@@ -18,13 +18,16 @@ type Filter struct {
 	AccountID   *bson.ObjectID
 	CardID      *bson.ObjectID // spends made with this credit card
 	CategoryID  *bson.ObjectID
-	Q           string    // text found in the vendor or UPI id, any case
-	Type        string    // one of validTypes
-	Direction   string    // debit | credit
-	From, To    time.Time // IST days, To inclusive; zero when unset
-	MinPaise    int64
-	MaxPaise    int64 // 0 = no cap
-	Owed        bool  // only payments someone owes back
+	VendorID    *bson.ObjectID
+	// VendorKeys picks payments with no vendor whose payee has one of these keys (see ledger.vendor_key), as the Vendors page groups them.
+	VendorKeys []string
+	Q          string    // text found in the vendor or UPI id, any case
+	Type       string    // one of validTypes
+	Direction  string    // debit | credit
+	From, To   time.Time // IST days, To inclusive; zero when unset
+	MinPaise   int64
+	MaxPaise   int64 // 0 = no cap
+	Owed       bool  // only payments someone owes back
 	// Status picks what needs attention: "review" (new vendor, not confirmed), "uncategorised" (no category yet) or "attention" (either).
 	Status string
 	Limit  int64
@@ -58,6 +61,12 @@ func (f Filter) Where(userID int64) (string, []any) {
 	}
 	if f.CategoryID != nil {
 		add("category_id = $%d", *f.CategoryID)
+	}
+	if f.VendorID != nil {
+		add("vendor_id = $%d", *f.VendorID)
+	}
+	if len(f.VendorKeys) > 0 {
+		add("vendor_id IS NULL AND type NOT IN ('transfer', 'card_bill_payment') AND ledger.vendor_key(raw_vendor, upi_id) = ANY($%d)", f.VendorKeys)
 	}
 	if f.Q != "" {
 		add("(raw_vendor ILIKE $%[1]d OR upi_id ILIKE $%[1]d)", db.Like(f.Q))
@@ -111,13 +120,23 @@ func ParseFilter(v url.Values) (f Filter, msg string) {
 		}
 		f.Limit = n
 	}
-	for name, dst := range map[string]**bson.ObjectID{"account_id": &f.AccountID, "card_id": &f.CardID, "category_id": &f.CategoryID} {
+	for name, dst := range map[string]**bson.ObjectID{"account_id": &f.AccountID, "card_id": &f.CardID, "category_id": &f.CategoryID, "vendor_id": &f.VendorID} {
 		if s := v.Get(name); s != "" {
 			id, err := bson.ObjectIDFromHex(s)
 			if err != nil {
 				return f, name + " is not a valid id"
 			}
 			*dst = &id
+		}
+	}
+	if s := v.Get("vendor_keys"); s != "" {
+		if f.VendorKeys = strings.Split(s, ","); len(f.VendorKeys) > 50 {
+			return f, "vendor_keys takes at most 50 keys"
+		}
+		for i, k := range f.VendorKeys {
+			if k == "-" { // payments with no payee name at all
+				f.VendorKeys[i] = ""
+			}
 		}
 	}
 	if f.Q = v.Get("q"); len(f.Q) > 100 {

@@ -224,16 +224,23 @@ func (s *Service) Match(ctx context.Context, name string, texts ...string) (*Ven
 // MatchIn is Match over vendors already loaded, so a batch of transactions reads the vendors once instead of once each. Pure.
 func MatchIn(all []Vendor, name string, texts ...string) *Vendor {
 	name = Normalize(name)
+	key := Key(name) // "TransAsia" is the vendor "TRANS ASIA"
+	if len(key) < minAlias {
+		key = ""
+	}
 	lower := make([]string, len(texts))
 	for i, t := range texts {
 		lower[i] = strings.ToLower(t)
 	}
 	for i := range all {
 		v := &all[i]
-		if name != "" && Normalize(v.Name) == name {
+		if name != "" && Normalize(v.Name) == name || key != "" && Key(v.Name) == key {
 			return v
 		}
 		for _, a := range v.Aliases {
+			if key != "" && Key(a) == key {
+				return v
+			}
 			for _, t := range lower {
 				if strings.Contains(t, a) {
 					return v

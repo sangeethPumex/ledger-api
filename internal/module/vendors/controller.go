@@ -160,3 +160,36 @@ func (c *Controller) AddAlias(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(204)
 }
+
+// Unmatched is the payees with no vendor yet, grouped, flagged and with a likely vendor each, plus vendors that look duplicated.
+func (c *Controller) Unmatched(w http.ResponseWriter, r *http.Request) {
+	u, err := c.svc.Unmatched(r.Context())
+	if err != nil {
+		c.fail(w, err, "list unmatched payees")
+		return
+	}
+	httpx.WriteJSON(w, 200, u)
+}
+
+// Link puts the payments under keys on a vendor: POST {keys, vendor_id} for one that exists, or {keys, name, category_id} for a new one.
+func (c *Controller) Link(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Keys       []string       `json:"keys"`
+		VendorID   *bson.ObjectID `json:"vendor_id"`
+		Name       string         `json:"name"`
+		CategoryID *bson.ObjectID `json:"category_id"`
+	}
+	if !httpx.Decode(w, r, &req) {
+		return
+	}
+	res, err := c.svc.Link(r.Context(), req.Keys, req.VendorID, req.Name, req.CategoryID)
+	if errors.Is(err, db.ErrNotFound) {
+		httpx.Err(w, 404, "nothing left to link: the vendor is gone or these payments were already linked")
+		return
+	}
+	if err != nil {
+		c.fail(w, err, "link payments")
+		return
+	}
+	httpx.WriteJSON(w, 200, res)
+}
