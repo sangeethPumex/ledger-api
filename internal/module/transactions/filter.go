@@ -20,14 +20,15 @@ type Filter struct {
 	CategoryID  *bson.ObjectID
 	VendorID    *bson.ObjectID
 	// VendorKeys picks payments with no vendor whose payee has one of these keys (see ledger.vendor_key), as the Vendors page groups them.
-	VendorKeys []string
-	Q          string    // text found in the vendor or UPI id, any case
-	Type       string    // one of validTypes
-	Direction  string    // debit | credit
-	From, To   time.Time // IST days, To inclusive; zero when unset
-	MinPaise   int64
-	MaxPaise   int64 // 0 = no cap
-	Owed       bool  // only payments someone owes back
+	VendorKeys  []string
+	Q           string    // text found in the vendor or UPI id, any case
+	Type        string    // one of validTypes
+	Direction   string    // debit | credit
+	From, To    time.Time // IST days, To inclusive; zero when unset
+	MinPaise    int64
+	MaxPaise    int64 // 0 = no cap
+	Owed        bool  // only payments someone owes back
+	HasLocation bool  // only payments with a place
 	// Status picks what needs attention: "review" (new vendor, not confirmed), "uncategorised" (no category yet) or "attention" (either).
 	Status string
 	Limit  int64
@@ -91,6 +92,9 @@ func (f Filter) Where(userID int64) (string, []any) {
 	}
 	if f.Owed {
 		conds = append(conds, "owed_paise > 0")
+	}
+	if f.HasLocation {
+		conds = append(conds, "lat IS NOT NULL AND lng IS NOT NULL")
 	}
 	switch f.Status {
 	case "review":
@@ -167,6 +171,7 @@ func ParseFilter(v url.Values) (f Filter, msg string) {
 		}
 	}
 	f.Owed = v.Get("owed") == "true"
+	f.HasLocation = v.Get("has_location") == "true"
 	if f.Status = v.Get("status"); f.Status != "" && f.Status != "review" && f.Status != "uncategorised" && f.Status != "attention" {
 		return f, "status must be review, uncategorised or attention"
 	}

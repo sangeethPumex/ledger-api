@@ -45,6 +45,22 @@ func (c *Controller) Unparsed(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, 200, out)
 }
 
+// Detail is GET /transactions/{id}.
+func (c *Controller) Detail(w http.ResponseWriter, r *http.Request) {
+	id, ok := httpx.PathID(w, r)
+	if !ok {
+		return
+	}
+	switch t, err := c.svc.Get(r.Context(), id); {
+	case err == nil:
+		httpx.WriteJSON(w, 200, t)
+	case errors.Is(err, db.ErrNotFound):
+		httpx.Err(w, 404, "transaction not found")
+	default:
+		httpx.Err(w, 500, "could not read transaction")
+	}
+}
+
 func (c *Controller) List(w http.ResponseWriter, r *http.Request) {
 	f, msg := ParseFilter(r.URL.Query())
 	if msg != "" {
@@ -62,7 +78,7 @@ func (c *Controller) List(w http.ResponseWriter, r *http.Request) {
 var sortFields = map[string]string{"date": "received_at", "amount": "amount_paise", "vendor": "raw_vendor", "type": "type"}
 
 // Search is the table's list: POST {page, limit, search, sort:{field,dir}, filter}, where filter takes the same keys as the GET query string
-// (q, category_id, account_id, card_id, type, direction, from, to, min, max, owed, needs_review) plus status: review | uncategorised | attention.
+// (q, category_id, account_id, card_id, type, direction, from, to, min, max, owed, has_location, needs_review) plus status: review | uncategorised | attention.
 // search is the same as filter.q; sort.field is date | amount | vendor | type (default: newest first).
 func (c *Controller) Search(w http.ResponseWriter, r *http.Request) {
 	var req httpx.PageQuery

@@ -16,7 +16,7 @@ type Service struct{ db *db.DB }
 
 func NewService(d *db.DB) *Service { return &Service{d} }
 
-const cols = `id, message, received_at, status, coalesce(fail_reason, '') AS fail_reason`
+const cols = `id, message, received_at, status, coalesce(fail_reason, '') AS fail_reason, lat, lng, round(location_accuracy_m)::int AS location_accuracy_m`
 
 func (s *Service) Get(ctx context.Context, id bson.ObjectID) (*RawTransaction, error) {
 	rt, err := db.Get[RawTransaction](ctx, s.db, `SELECT `+cols+` FROM ledger.raw_transactions WHERE user_id = $1 AND id = $2`, s.db.UserID, id)

@@ -30,6 +30,33 @@ func TestParseFilter(t *testing.T) {
 	}
 }
 
+func TestParseFilterHasLocation(t *testing.T) {
+	f, _ := ParseFilter(url.Values{"has_location": {"true"}})
+	if where, _ := f.Where(7); !strings.Contains(where, "lat IS NOT NULL AND lng IS NOT NULL") {
+		t.Errorf("where %s", where)
+	}
+	f, _ = ParseFilter(url.Values{})
+	if where, _ := f.Where(7); strings.Contains(where, "lat") {
+		t.Errorf("no filter should not mention lat: %s", where)
+	}
+}
+
+func TestPlace(t *testing.T) {
+	lat, lng, acc, neg := 12.97, 77.59, 25, -1
+	if a, b, c := place(&lat, &lng, &acc); a == nil || b == nil || c == nil {
+		t.Error("a good location was dropped")
+	}
+	if _, _, c := place(&lat, &lng, &neg); c != nil {
+		t.Error("a negative accuracy was kept")
+	}
+	bad := 91.0
+	for _, p := range [][2]*float64{{&bad, &lng}, {&lat, nil}, {nil, &lng}} {
+		if a, b, c := place(p[0], p[1], &acc); a != nil || b != nil || c != nil {
+			t.Errorf("kept a bad location %v", p)
+		}
+	}
+}
+
 func first(s string, _ []any) string { return s }
 
 func TestParseFilterStatus(t *testing.T) {

@@ -17,7 +17,7 @@ import (
 // Columns lists everything a Transaction holds, splits included, from a table aliased t.
 const Columns = `id, raw_id, type, amount_paise, occurred_at, received_at, bank, account_last4, direction, account_id, card_id, ref,
 	raw_vendor, note, upi_id, vendor_id, category_id, paid_card_id, type_before, category_set, owed_from, owed_paise, repaid_paise,
-	needs_review, review_reason, suggested_category_id, model, prompt_version, created_at,
+	needs_review, review_reason, suggested_category_id, model, prompt_version, created_at, lat, lng, location_accuracy_m,
 	(SELECT json_agg(json_build_object('category_id', p.category_id, 'paise', p.paise) ORDER BY p.position)
 	   FROM ledger.transaction_splits p WHERE p.user_id = t.user_id AND p.transaction_id = t.id) AS splits`
 
@@ -25,12 +25,12 @@ const Columns = `id, raw_id, type, amount_paise, occurred_at, received_at, bank,
 func Queue(b *pgx.Batch, userID int64, t *Transaction) *pgx.QueuedQuery {
 	return b.Queue(`INSERT INTO ledger.transactions (user_id, id, raw_id, type, amount_paise, occurred_at, received_at, bank, account_last4,
 			direction, account_id, card_id, ref, raw_vendor, note, upi_id, vendor_id, category_id, paid_card_id, category_set, owed_from,
-			owed_paise, needs_review, review_reason, suggested_category_id, model, prompt_version, created_at, type_before)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29)
+			owed_paise, needs_review, review_reason, suggested_category_id, model, prompt_version, created_at, type_before, lat, lng, location_accuracy_m)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)
 		ON CONFLICT (user_id, raw_id) DO NOTHING`,
 		userID, t.ID, t.RawID, t.Type, t.AmountPaise, t.OccurredAt, t.ReceivedAt, t.Bank, t.AccountLast4,
 		t.Direction, t.AccountID, t.CardID, t.Ref, t.RawVendor, t.Note, t.UPIID, t.VendorID, t.CategoryID, t.PaidCardID, t.CategorySet, t.OwedFrom,
-		t.OwedPaise, t.NeedsReview, t.ReviewReason, t.SuggestedCategoryID, t.Model, t.PromptVersion, t.CreatedAt, t.TypeBefore)
+		t.OwedPaise, t.NeedsReview, t.ReviewReason, t.SuggestedCategoryID, t.Model, t.PromptVersion, t.CreatedAt, t.TypeBefore, t.Lat, t.Lng, t.AccuracyM)
 }
 
 // Imported reports whether a statement row with this stand-in message is already in.

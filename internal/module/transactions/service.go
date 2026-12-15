@@ -115,6 +115,7 @@ func (s *Service) Parse(ctx context.Context, rawID bson.ObjectID) error {
 		RawVendor: e.RawVendor, UPIID: strings.ToLower(e.UPIID),
 		Model: model, PromptVersion: version, CreatedAt: time.Now().UTC(),
 	}
+	t.Lat, t.Lng, t.AccuracyM = place(raw.Lat, raw.Lng, raw.AccuracyM)
 	v, err := s.vendors.Match(ctx, e.RawVendor, e.RawVendor, t.UPIID, raw.Message)
 	if err != nil {
 		return fail("db_error", err)
@@ -163,6 +164,17 @@ func (s *Service) Parse(ctx context.Context, rawID bson.ObjectID) error {
 		s.OnInsert()
 	}
 	return s.raw.SetStatus(ctx, rawID, raw_transactions.StatusParsed, "")
+}
+
+// place keeps a location only when both coordinates are there and on the globe; a bad one from a phone is dropped, not stored.
+func place(lat, lng *float64, acc *int) (*float64, *float64, *int) {
+	if lat == nil || lng == nil || *lat < -90 || *lat > 90 || *lng < -180 || *lng > 180 {
+		return nil, nil, nil
+	}
+	if acc != nil && *acc < 0 {
+		acc = nil
+	}
+	return lat, lng, acc
 }
 
 // Resync re-applies vendors to existing transactions after a vendor change:

@@ -59,4 +59,8 @@ type Transaction struct {
 	Model               string         `json:"model" db:"model"`
 	PromptVersion       string         `json:"prompt_version" db:"prompt_version"`
 	CreatedAt           time.Time      `json:"created_at" db:"created_at"`
+	// Where the payment was made, when the phone sent it. Lat and Lng are set together; nil means unknown, not zero.
+	Lat       *float64 `json:"lat,omitempty" db:"lat"`
+	Lng       *float64 `json:"lng,omitempty" db:"lng"`
+	AccuracyM *int     `json:"accuracy_m,omitempty" db:"location_accuracy_m"`
 }

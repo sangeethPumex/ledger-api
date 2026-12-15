@@ -24,4 +24,8 @@ type RawTransaction struct {
 	ReceivedAt time.Time     `db:"received_at" json:"received_at"`
 	Status     string        `db:"status" json:"status"`
 	FailReason string        `db:"fail_reason" json:"fail_reason,omitempty"`
+	// Where the phone was when it sent the message; nil when it did not say.
+	Lat       *float64 `db:"lat" json:"lat,omitempty"`
+	Lng       *float64 `db:"lng" json:"lng,omitempty"`
+	AccuracyM *int     `db:"location_accuracy_m" json:"accuracy_m,omitempty"`
 }
