@@ -102,11 +102,12 @@ func (c *Controller) Update(w http.ResponseWriter, r *http.Request) {
 		Name       *string        `json:"name"`
 		CategoryID *bson.ObjectID `json:"category_id"`
 		Aliases    *[]string      `json:"aliases"`
+		Location   *Location      `json:"location"` // nil leaves it; both coordinates null clears it
 	}
 	if !httpx.Decode(w, r, &req) {
 		return
 	}
-	if err := c.svc.Update(r.Context(), id, req.Name, req.CategoryID, req.Aliases); err != nil {
+	if err := c.svc.Update(r.Context(), id, req.Name, req.CategoryID, req.Aliases, req.Location); err != nil {
 		c.fail(w, err, "update vendor")
 		return
 	}

@@ -32,7 +32,7 @@ func TestParseFilter(t *testing.T) {
 
 func TestParseFilterHasLocation(t *testing.T) {
 	f, _ := ParseFilter(url.Values{"has_location": {"true"}})
-	if where, _ := f.Where(7); !strings.Contains(where, "lat IS NOT NULL AND lng IS NOT NULL") {
+	if where, _ := f.Where(7); !strings.Contains(where, "v.lat IS NOT NULL") {
 		t.Errorf("where %s", where)
 	}
 	f, _ = ParseFilter(url.Values{})

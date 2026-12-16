@@ -14,10 +14,18 @@ import (
 	"ledger-backend/internal/db"
 )
 
+// A payment shows where the phone sent it from; with none, at its vendor's fixed place. Read, never copied, so changing a vendor's
+// place moves every payment that had none of its own.
+const (
+	placeLat = `coalesce(t.lat, (SELECT v.lat FROM ledger.vendors v WHERE v.user_id = t.user_id AND v.id = t.vendor_id))`
+	placeLng = `coalesce(t.lng, (SELECT v.lng FROM ledger.vendors v WHERE v.user_id = t.user_id AND v.id = t.vendor_id))`
+)
+
 // Columns lists everything a Transaction holds, splits included, from a table aliased t.
 const Columns = `id, raw_id, type, amount_paise, occurred_at, received_at, bank, account_last4, direction, account_id, card_id, ref,
 	raw_vendor, note, upi_id, vendor_id, category_id, paid_card_id, type_before, category_set, owed_from, owed_paise, repaid_paise,
-	needs_review, review_reason, suggested_category_id, model, prompt_version, created_at, lat, lng, location_accuracy_m,
+	needs_review, review_reason, suggested_category_id, model, prompt_version, created_at,
+	`+placeLat+` AS lat, `+placeLng+` AS lng, location_accuracy_m,
 	(SELECT json_agg(json_build_object('category_id', p.category_id, 'paise', p.paise) ORDER BY p.position)
 	   FROM ledger.transaction_splits p WHERE p.user_id = t.user_id AND p.transaction_id = t.id) AS splits`
 

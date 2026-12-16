@@ -94,7 +94,7 @@ func (f Filter) Where(userID int64) (string, []any) {
 		conds = append(conds, "owed_paise > 0")
 	}
 	if f.HasLocation {
-		conds = append(conds, "lat IS NOT NULL AND lng IS NOT NULL")
+		conds = append(conds, "(lat IS NOT NULL OR EXISTS (SELECT 1 FROM ledger.vendors v WHERE v.user_id = t.user_id AND v.id = t.vendor_id AND v.lat IS NOT NULL))")
 	}
 	switch f.Status {
 	case "review":

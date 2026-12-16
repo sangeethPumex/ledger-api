@@ -24,7 +24,7 @@ type Service struct {
 func NewService(d *db.DB) *Service { return &Service{db: d} }
 
 // cols reads a vendor with its aliases in the order they were added.
-const cols = `id, name, category_id, ARRAY(SELECT a.alias FROM ledger.vendor_aliases a
+const cols = `id, name, category_id, lat, lng, ARRAY(SELECT a.alias FROM ledger.vendor_aliases a
 	WHERE a.user_id = v.user_id AND a.vendor_id = v.id ORDER BY a.position) AS aliases`
 
 func (s *Service) changed(ctx context.Context) {
@@ -73,8 +73,8 @@ func (s *Service) Create(ctx context.Context, name string, cat *bson.ObjectID, a
 	return v, nil
 }
 
-// Update changes whichever of name, category and aliases are non-nil. Aliases replace the whole list.
-func (s *Service) Update(ctx context.Context, id bson.ObjectID, name *string, cat *bson.ObjectID, aliases *[]string) error {
+// Update changes whichever of name, category, aliases and location are non-nil. Aliases replace the whole list.
+func (s *Service) Update(ctx context.Context, id bson.ObjectID, name *string, cat *bson.ObjectID, aliases *[]string, loc *Location) error {
 	if name != nil {
 		n := strings.TrimSpace(*name)
 		if n == "" {
@@ -82,7 +82,10 @@ func (s *Service) Update(ctx context.Context, id bson.ObjectID, name *string, ca
 		}
 		name = &n
 	}
-	if name == nil && cat == nil && aliases == nil {
+	if name == nil && cat == nil && aliases == nil && loc == nil {
+		return ErrInvalid
+	}
+	if loc != nil && (loc.Lat == nil) != (loc.Lng == nil) || loc != nil && loc.Lat != nil && (*loc.Lat < -90 || *loc.Lat > 90 || *loc.Lng < -180 || *loc.Lng > 180) {
 		return ErrInvalid
 	}
 	err := s.db.Tx(ctx, func(tx pgx.Tx) error {
@@ -93,6 +96,11 @@ func (s *Service) Update(ctx context.Context, id bson.ObjectID, name *string, ca
 		}
 		if tag.RowsAffected() == 0 {
 			return db.ErrNotFound
+		}
+		if loc != nil {
+			if _, err := tx.Exec(ctx, `UPDATE ledger.vendors SET lat = $3, lng = $4 WHERE user_id = $1 AND id = $2`, s.db.UserID, id, loc.Lat, loc.Lng); err != nil {
+				return err
+			}
 		}
 		if aliases == nil {
 			return nil
