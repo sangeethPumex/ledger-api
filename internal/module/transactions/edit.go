@@ -21,6 +21,12 @@ type EditPatch struct {
 	Note        string       `json:"note"`
 	Source      *SourcePatch `json:"source"` // both empty means cash
 	Vendor      *string      `json:"vendor"` // empty clears the payee
+	Location    *Location    `json:"location"` // nil leaves the place alone; both coordinates nil clears it
+}
+
+type Location struct {
+	Lat *float64 `json:"lat"`
+	Lng *float64 `json:"lng"`
 }
 
 type SourcePatch struct {
@@ -67,6 +73,17 @@ func planEdit(t Transaction, e *EditPatch, now time.Time) (set, unset map[string
 	if e.OccurredAt != nil {
 		at := e.OccurredAt.UTC()
 		set["occurred_at"], set["received_at"] = at, at
+	}
+	if l := e.Location; l != nil {
+		// A place typed by hand has no phone accuracy, so that goes too.
+		unset["location_accuracy_m"] = ""
+		if l.Lat == nil && l.Lng == nil {
+			unset["lat"], unset["lng"] = "", ""
+		} else if lat, lng, _ := place(l.Lat, l.Lng, nil); lat == nil {
+			return nil, nil, ErrPatch("location must be a latitude and longitude on the globe")
+		} else {
+			set["lat"], set["lng"] = *lat, *lng
+		}
 	}
 	for k, v := range map[string]string{"ref": e.Ref, "note": e.Note} {
 		if v == "" {

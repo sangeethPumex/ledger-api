@@ -69,6 +69,25 @@ func TestPlanEditLeavesTheDateAloneWhenNotSent(t *testing.T) {
 	}
 }
 
+func TestPlanEditLocation(t *testing.T) {
+	lat, lng, off := 12.97, 77.59, 200.0
+	e := okEdit()
+	e.Location = &Location{&lat, &lng}
+	if set, _, err := planEdit(Transaction{}, &e, editNow); err != nil || set["lat"] != lat || set["lng"] != lng {
+		t.Fatalf("set = %v, err = %v", set, err)
+	}
+	e.Location = &Location{}
+	if _, unset, err := planEdit(Transaction{}, &e, editNow); err != nil || unset["lat"] == nil || unset["lng"] == nil {
+		t.Fatalf("clear: unset = %v, err = %v", unset, err)
+	}
+	for _, l := range []Location{{&lat, nil}, {&off, &lng}} {
+		e.Location = &l
+		if _, _, err := planEdit(Transaction{}, &e, editNow); err == nil {
+			t.Errorf("%v should be refused", l)
+		}
+	}
+}
+
 func TestPlanEditDirectionAndText(t *testing.T) {
 	e := okEdit()
 	e.Type, e.Direction, e.Note, e.Ref = "income", "debit", "  rent back  ", "  "
