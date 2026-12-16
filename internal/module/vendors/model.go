@@ -18,6 +18,9 @@ type Vendor struct {
 	// Lat and Lng are the vendor's one fixed place, when it has one: both set or both nil.
 	Lat *float64 `db:"lat" json:"lat,omitempty"`
 	Lng *float64 `db:"lng" json:"lng,omitempty"`
+	// Description is free text for the vendor page. HasPhoto says GET /vendors/{id}/photo has an image to serve.
+	Description string `db:"description" json:"description,omitempty"`
+	HasPhoto    bool   `db:"has_photo" json:"has_photo,omitempty"`
 }
 
 // Location is a place to set on a vendor. Both nil clears it.

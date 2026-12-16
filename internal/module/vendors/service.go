@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -15,8 +18,19 @@ import (
 
 var ErrInvalid = errors.New("invalid vendor")
 
+// Files is where vendor photos live (an S3 bucket); *vehicles.Store fits.
+type Files interface {
+	Put(ctx context.Context, key, ctype string, data []byte) error
+	Get(ctx context.Context, key string) (io.ReadCloser, error)
+	Delete(ctx context.Context, keys ...string) error
+}
+
+var ErrNoStore = errors.New("file storage is not set up")
+
 type Service struct {
 	db *db.DB
+	// Files stays a true nil without a bucket; photo endpoints then answer 503.
+	Files Files
 	// OnChange runs after any write that can change how transactions resolve.
 	OnChange func(ctx context.Context)
 }
@@ -24,7 +38,7 @@ type Service struct {
 func NewService(d *db.DB) *Service { return &Service{db: d} }
 
 // cols reads a vendor with its aliases in the order they were added.
-const cols = `id, name, category_id, lat, lng, ARRAY(SELECT a.alias FROM ledger.vendor_aliases a
+const cols = `id, name, category_id, lat, lng, description, photo <> '' AS has_photo, ARRAY(SELECT a.alias FROM ledger.vendor_aliases a
 	WHERE a.user_id = v.user_id AND a.vendor_id = v.id ORDER BY a.position) AS aliases`
 
 func (s *Service) changed(ctx context.Context) {
@@ -73,8 +87,15 @@ func (s *Service) Create(ctx context.Context, name string, cat *bson.ObjectID, a
 	return v, nil
 }
 
-// Update changes whichever of name, category, aliases and location are non-nil. Aliases replace the whole list.
-func (s *Service) Update(ctx context.Context, id bson.ObjectID, name *string, cat *bson.ObjectID, aliases *[]string, loc *Location) error {
+// Update changes whichever of name, category, aliases, location and description are non-nil. Aliases replace the whole list.
+func (s *Service) Update(ctx context.Context, id bson.ObjectID, name *string, cat *bson.ObjectID, aliases *[]string, loc *Location, desc *string) error {
+	if desc != nil {
+		d := strings.TrimSpace(*desc)
+		if len(d) > 2000 {
+			return ErrInvalid
+		}
+		desc = &d
+	}
 	if name != nil {
 		n := strings.TrimSpace(*name)
 		if n == "" {
@@ -82,15 +103,15 @@ func (s *Service) Update(ctx context.Context, id bson.ObjectID, name *string, ca
 		}
 		name = &n
 	}
-	if name == nil && cat == nil && aliases == nil && loc == nil {
+	if name == nil && cat == nil && aliases == nil && loc == nil && desc == nil {
 		return ErrInvalid
 	}
 	if loc != nil && (loc.Lat == nil) != (loc.Lng == nil) || loc != nil && loc.Lat != nil && (*loc.Lat < -90 || *loc.Lat > 90 || *loc.Lng < -180 || *loc.Lng > 180) {
 		return ErrInvalid
 	}
 	err := s.db.Tx(ctx, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE ledger.vendors SET name = coalesce($3, name), category_id = coalesce($4, category_id) WHERE user_id = $1 AND id = $2`,
-			s.db.UserID, id, name, cat)
+		tag, err := tx.Exec(ctx, `UPDATE ledger.vendors SET name = coalesce($3, name), category_id = coalesce($4, category_id), description = coalesce($5, description) WHERE user_id = $1 AND id = $2`,
+			s.db.UserID, id, name, cat, desc)
 		if err != nil {
 			return err
 		}
@@ -117,6 +138,62 @@ func (s *Service) Update(ctx context.Context, id bson.ObjectID, name *string, ca
 		s.changed(ctx)
 	}
 	return err
+}
+
+func (s *Service) photoKey(ctx context.Context, id bson.ObjectID) (string, error) {
+	if s.Files == nil {
+		return "", ErrNoStore
+	}
+	var key string
+	err := s.db.QueryRow(ctx, `SELECT photo FROM ledger.vendors WHERE user_id = $1 AND id = $2`, s.db.UserID, id).Scan(&key)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", db.ErrNotFound
+	}
+	return key, err
+}
+
+// SetPhoto stores the image under a new key (so browsers never keep a stale one) and drops the old one.
+func (s *Service) SetPhoto(ctx context.Context, id bson.ObjectID, ctype string, data []byte) error {
+	old, err := s.photoKey(ctx, id)
+	if err != nil {
+		return err
+	}
+	key := fmt.Sprintf("vendors/%s/%d", id.Hex(), time.Now().UnixMilli())
+	if err := s.Files.Put(ctx, key, ctype, data); err != nil {
+		return err
+	}
+	if err := s.db.One(ctx, `UPDATE ledger.vendors SET photo = $3 WHERE user_id = $1 AND id = $2`, s.db.UserID, id, key); err != nil {
+		return err
+	}
+	if old != "" {
+		if err := s.Files.Delete(ctx, old); err != nil {
+			log.Printf("vendors: old photo %s left in the bucket: %v", old, err)
+		}
+	}
+	return nil
+}
+
+// Photo opens the vendor's image; the caller closes it.
+func (s *Service) Photo(ctx context.Context, id bson.ObjectID) (io.ReadCloser, error) {
+	key, err := s.photoKey(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if key == "" {
+		return nil, db.ErrNotFound
+	}
+	return s.Files.Get(ctx, key)
+}
+
+func (s *Service) DeletePhoto(ctx context.Context, id bson.ObjectID) error {
+	key, err := s.photoKey(ctx, id)
+	if err != nil || key == "" {
+		return err
+	}
+	if err := s.Files.Delete(ctx, key); err != nil {
+		return err
+	}
+	return s.db.One(ctx, `UPDATE ledger.vendors SET photo = '' WHERE user_id = $1 AND id = $2`, s.db.UserID, id)
 }
 
 // Delete removes a vendor. Its transactions go back to review, unless another vendor still matches them.

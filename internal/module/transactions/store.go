@@ -17,8 +17,9 @@ import (
 // A payment shows where the phone sent it from; with none, at its vendor's fixed place. Read, never copied, so changing a vendor's
 // place moves every payment that had none of its own.
 const (
-	placeLat = `coalesce(t.lat, (SELECT v.lat FROM ledger.vendors v WHERE v.user_id = t.user_id AND v.id = t.vendor_id))`
-	placeLng = `coalesce(t.lng, (SELECT v.lng FROM ledger.vendors v WHERE v.user_id = t.user_id AND v.id = t.vendor_id))`
+	// The vendor's fixed place wins over the phone's: a restaurant is where the restaurant is, whatever the phone reported.
+	placeLat = `coalesce((SELECT v.lat FROM ledger.vendors v WHERE v.user_id = t.user_id AND v.id = t.vendor_id), t.lat)`
+	placeLng = `coalesce((SELECT v.lng FROM ledger.vendors v WHERE v.user_id = t.user_id AND v.id = t.vendor_id), t.lng)`
 )
 
 // Columns lists everything a Transaction holds, splits included, from a table aliased t.

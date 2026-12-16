@@ -2,6 +2,8 @@ package vendors
 
 import (
 	"errors"
+	"io"
+	"log"
 	"net/http"
 	"strings"
 
@@ -21,6 +23,8 @@ func (c *Controller) fail(w http.ResponseWriter, err error, what string) {
 		httpx.Err(w, 400, "invalid input")
 	case errors.Is(err, db.ErrNotFound):
 		httpx.Err(w, 404, "vendor not found")
+	case errors.Is(err, ErrNoStore):
+		httpx.Err(w, 503, err.Error())
 	case db.IsDuplicate(err):
 		httpx.Err(w, 409, "name or alias already used by a vendor")
 	default:
@@ -102,13 +106,75 @@ func (c *Controller) Update(w http.ResponseWriter, r *http.Request) {
 		Name       *string        `json:"name"`
 		CategoryID *bson.ObjectID `json:"category_id"`
 		Aliases    *[]string      `json:"aliases"`
-		Location   *Location      `json:"location"` // nil leaves it; both coordinates null clears it
+		Location    *Location      `json:"location"` // nil leaves it; both coordinates null clears it
+		Description *string        `json:"description"`
 	}
 	if !httpx.Decode(w, r, &req) {
 		return
 	}
-	if err := c.svc.Update(r.Context(), id, req.Name, req.CategoryID, req.Aliases, req.Location); err != nil {
+	if err := c.svc.Update(r.Context(), id, req.Name, req.CategoryID, req.Aliases, req.Location, req.Description); err != nil {
 		c.fail(w, err, "update vendor")
+		return
+	}
+	w.WriteHeader(204)
+}
+
+const maxPhoto = 10 << 20
+
+var photoTypes = map[string]bool{"image/png": true, "image/jpeg": true, "image/webp": true}
+
+// SetPhoto takes the image as the raw body with its Content-Type (PNG, JPEG or WebP).
+func (c *Controller) SetPhoto(w http.ResponseWriter, r *http.Request) {
+	id, ok := httpx.PathID(w, r)
+	if !ok {
+		return
+	}
+	ctype := strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0])
+	if !photoTypes[ctype] {
+		httpx.Err(w, 400, "use a PNG, JPEG or WebP image")
+		return
+	}
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPhoto))
+	if err != nil {
+		httpx.Err(w, 413, "photos must be under 10 MB")
+		return
+	}
+	if len(data) == 0 {
+		httpx.Err(w, 400, "the file is empty")
+		return
+	}
+	if err := c.svc.SetPhoto(r.Context(), id, ctype, data); err != nil {
+		c.fail(w, err, "save photo")
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func (c *Controller) Photo(w http.ResponseWriter, r *http.Request) {
+	id, ok := httpx.PathID(w, r)
+	if !ok {
+		return
+	}
+	body, err := c.svc.Photo(r.Context(), id)
+	if err != nil {
+		c.fail(w, err, "open photo")
+		return
+	}
+	defer body.Close()
+	// The URL stays the same when the photo is replaced, so the browser must ask again.
+	w.Header().Set("Cache-Control", "private, no-cache")
+	if _, err := io.Copy(w, body); err != nil {
+		log.Printf("vendors: send photo: %v", err)
+	}
+}
+
+func (c *Controller) DeletePhoto(w http.ResponseWriter, r *http.Request) {
+	id, ok := httpx.PathID(w, r)
+	if !ok {
+		return
+	}
+	if err := c.svc.DeletePhoto(r.Context(), id); err != nil {
+		c.fail(w, err, "delete photo")
 		return
 	}
 	w.WriteHeader(204)

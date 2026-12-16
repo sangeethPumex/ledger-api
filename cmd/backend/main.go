@@ -209,6 +209,9 @@ func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client,
 	catSvc, err := categories.NewService(ctx, d)
 	check(err)
 	vendSvc := vendors.NewService(d)
+	if store != nil { // a nil *Store in the interface would not be nil
+		vendSvc.Files = store
+	}
 	accSvc, err := accounts.NewService(ctx, d)
 	check(err)
 	cardSvc := cards.NewService(d)
