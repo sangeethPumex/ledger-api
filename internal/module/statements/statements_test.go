@@ -67,6 +67,14 @@ GRAND TOTAL 401.78 50.5
 	unionText = `01-11-2026 S1 UPIAB/630712345678/DR/ASHA/UBIN/asha@ybl 100.00(Dr) 900.00(Cr)
 02-11-2026 S2 UPIAB/630712345678/REV/999/UBIN/x 100.00(Cr) 1,000.00(Cr)
 03-11-2026 S3 NEFT salary 5,000.00(Cr) 6,000.00(Cr)
+04-11-2026 T4
+UPIAR/630700000001/CR/JANE DO
+/HDFC/janedoe
+1,000.00(Cr) 7,000.00(Cr)
+05-11-2026 T5
+UPIAR/630700000002/DR/RAVI KUM
+/SBIN/ravi@ok
+200.00(Dr) 6,800.00(Cr)
 `
 )
 
@@ -84,7 +92,7 @@ func TestParseLayouts(t *testing.T) {
 		{"HDFC Bank", hdfcNetText, "HDFC net banking", "03-11 expense debit 25000 ASHA STORES\n04-11 income credit 10000 HDFC Bank interest"},
 		{"Kotak Bank", kotakText, "Kotak", "03-11 expense debit 40000 RAVI\n04-11 transfer credit 5000 JANE DOE"},
 		{"Federal Bank", federalText, "Federal Bank", "03-11 expense debit 40000 ravi@oksbi\n03-11 income credit 5050 jane.doe@fbl\n04-11 expense debit 178 Federal Bank charges"},
-		{"Union Bank of India", unionText, "Union Bank", "01-11 expense debit 10000 ASHA\n02-11 refund credit 10000 ASHA\n03-11 income credit 500000 "},
+		{"Union Bank of India", unionText, "Union Bank", "01-11 expense debit 10000 ASHA\n02-11 refund credit 10000 ASHA\n03-11 income credit 500000 \n04-11 transfer credit 100000 JANE DO\n05-11 expense debit 20000 RAVI KUM"},
 	} {
 		p := read(context.Background(), []byte(strings.ReplaceAll(c.text, "\n", "\r\n")), formatsFor(c.bank), "", "Jane Doe")
 		if p.err != nil {
@@ -209,7 +217,7 @@ func TestReadPDF(t *testing.T) {
 		t.Skip("pdftotext not installed")
 	}
 	p := read(context.Background(), tinyPDF(unionText), formatsFor("union"), "", "")
-	if p.err != nil || len(p.rows) != 3 {
+	if p.err != nil || len(p.rows) != 5 {
 		t.Fatalf("%d rows, %v", len(p.rows), p.err)
 	}
 	if p = read(context.Background(), []byte("%PDF-1.4 broken"), formatsFor("union"), "", ""); p.err == nil {

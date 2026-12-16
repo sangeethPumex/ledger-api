@@ -73,6 +73,8 @@ var (
 
 	unionStart   = regexp.MustCompile(`^\d{2}-\d{2}-\d{4} .*\((?:Cr|Dr)\)`)
 	unionRow     = regexp.MustCompile(`^(\d{2}-\d{2}-\d{4}) (\S+) (.+) ([\d,]+\.?\d*)\((Cr|Dr)\) ([\d,]+\.?\d*)\((?:Cr|Dr)\)$`)
+	unionDay     = regexp.MustCompile(`^\d{2}-\d{2}-\d{4} \S+$`)
+	unionEnd     = regexp.MustCompile(`[\d,]+\.?\d*\((?:Cr|Dr)\) [\d,]+\.?\d*\((?:Cr|Dr)\)$`)
 	unionRemarks = regexp.MustCompile(`^UPIA[BR]/(\d+)/(CR|DR|REV)/([^/]*)/[^/]*/(.*)$`)
 )
 
@@ -97,10 +99,11 @@ func date(layout, s string) (time.Time, error) {
 
 func lines(body string) []string { return strings.Split(strings.ReplaceAll(body, "\r", ""), "\n") }
 
-// isSelf says whether a payee name is the account holder, which makes the row a move between own accounts.
+// isSelf says whether a payee name is the account holder, which makes the row a move between own accounts. Union Bank cuts
+// the payee to 8 characters, so the start of the holder's name counts too, when long enough not to match by chance.
 func isSelf(name, holder string) bool {
-	holder = strings.ToLower(strings.TrimSpace(holder))
-	return holder != "" && strings.Contains(strings.ToLower(name), holder)
+	holder, name = strings.ToLower(strings.TrimSpace(holder)), strings.ToLower(strings.TrimSpace(name))
+	return holder != "" && (strings.Contains(name, holder) || len(name) >= 6 && strings.HasPrefix(holder, name))
 }
 
 // newRow builds a row from its date, amount and balance as printed.
@@ -343,8 +346,25 @@ scan:
 // only checked through the row after it.
 func parseUnion(body, holder string) ([]Row, error) {
 	var rows []Row
+	// Newer statements wrap a row: date and id, the remarks over a line or two, then amount and balance. Join them back into
+	// one line; the remarks were cut mid-word, so their pieces join with no space.
+	var joined []string
+	part := ""
 	for _, l := range lines(body) {
 		l = strings.TrimSpace(l)
+		switch {
+		case unionRow.MatchString(l):
+			joined, part = append(joined, l), ""
+		case unionDay.MatchString(l):
+			part = l + " "
+		case part == "":
+		case unionEnd.MatchString(l):
+			joined, part = append(joined, strings.TrimSpace(part)+" "+l), ""
+		default:
+			part += l
+		}
+	}
+	for _, l := range joined {
 		m := unionRow.FindStringSubmatch(l)
 		if m == nil {
 			if unionStart.MatchString(l) {
