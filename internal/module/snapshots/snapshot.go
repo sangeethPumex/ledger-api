@@ -29,6 +29,7 @@ const (
 	SourceBackfill = "backfill"
 	ValuedMarket   = "market" // holdings at their quoted price or NAV on the day
 	ValuedCost     = "cost"   // holdings at what was paid: no price was recorded for that day
+	ValuedStocks   = "stocks" // stocks at that day's Yahoo close, funds and other holdings still at cost
 )
 
 type AccountBal struct {
@@ -110,6 +111,13 @@ func DaysBetween(from, to string) []string {
 // that day. deltas maps account -> day -> net movement (only transactions on or after the account's opening). An account does not appear
 // on days before its opening day. Pure.
 func Balances(days []string, accs []accounts.Account, deltas map[bson.ObjectID]map[string]int64) map[string][]AccountBal {
+	return BalancesWithPre(days, accs, deltas, nil)
+}
+
+// BalancesWithPre is Balances that also looks back past an account's opening: pre is the movement from before the opening time (account ->
+// day -> net). The opening balance already includes it, so the balance on an earlier day is the opening balance minus what moved after that
+// day. The account shows from its first such movement; with none it still shows only from its opening day. Pure.
+func BalancesWithPre(days []string, accs []accounts.Account, deltas, pre map[bson.ObjectID]map[string]int64) map[string][]AccountBal {
 	out := make(map[string][]AccountBal, len(days))
 	if len(days) == 0 {
 		return out
@@ -121,13 +129,27 @@ func Balances(days []string, accs []accounts.Account, deltas map[bson.ObjectID]m
 				run += v
 			}
 		}
+		var preTotal, preRun int64 // all pre-opening movement, and the part up to the day being walked
+		first := ""
+		for d, v := range pre[a.ID] {
+			preTotal += v
+			if d < days[0] {
+				preRun += v
+			}
+			if first == "" || d < first {
+				first = d
+			}
+		}
 		opened := Day(a.OpeningAt)
 		for _, d := range days {
 			run += deltas[a.ID][d]
-			if d < opened {
-				continue
+			preRun += pre[a.ID][d]
+			switch {
+			case d >= opened:
+				out[d] = append(out[d], AccountBal{ID: a.ID, Name: a.Name, Bank: a.Bank, Last4: a.Last4, Paise: run})
+			case first != "" && d >= first:
+				out[d] = append(out[d], AccountBal{ID: a.ID, Name: a.Name, Bank: a.Bank, Last4: a.Last4, Paise: a.OpeningBalancePaise - (preTotal - preRun)})
 			}
-			out[d] = append(out[d], AccountBal{ID: a.ID, Name: a.Name, Bank: a.Bank, Last4: a.Last4, Paise: run})
 		}
 	}
 	return out
@@ -142,6 +164,29 @@ func StocksAt(lots []stocks.Lot, day string) Holding {
 		}
 	}
 	return Holding{Invested: toPaise(h), Value: toPaise(h)}
+}
+
+// StocksValuedAt is StocksAt with each lot at the last close on or before day (closes: symbol -> day -> price). A lot with no close
+// within ten days is counted at cost, and priced is then false. priced is also false when no lot was held. Pure.
+func StocksValuedAt(lots []stocks.Lot, day string, closes map[string]map[string]float64) (h Holding, priced bool) {
+	var cost, value float64
+	priced = true
+	held := false
+	for _, l := range lots {
+		if l.BuyDate > day {
+			continue
+		}
+		held = true
+		c := l.Quantity * l.BuyPrice
+		cost += c
+		if p, ok := stocks.CloseOn(closes[l.Symbol], day); ok {
+			value += l.Quantity * p
+		} else {
+			value += c
+			priced = false
+		}
+	}
+	return Holding{Invested: toPaise(cost), Value: toPaise(value)}, held && priced
 }
 
 // FundsAt is the cost of the funds held on day: joined on or before it (no join date counts as always held) and not yet exited. Pure.

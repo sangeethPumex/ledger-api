@@ -49,7 +49,7 @@ func TestAccountDetailFigures(t *testing.T) {
 		t.Errorf("month: in %d out %d n %d", in, out, n)
 	}
 
-	series := Series(1000_00, flows, now)
+	series := Series(1000_00, flows, now, 30)
 	if len(series) != 30 || series[29].Paise != 1000_00 || series[29].Date != "2026-10-28" {
 		t.Fatalf("series end: %+v", series[29])
 	}

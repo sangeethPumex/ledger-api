@@ -284,7 +284,11 @@ func (s *Service) Unmatched(ctx context.Context) (*Unmatched, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Unmatched{Clusters: ClusterGroups(groups, vs), Duplicates: Duplicates(vs)}, nil
+	clusters := ClusterGroups(groups, vs)
+	if clusters == nil {
+		clusters = []Cluster{} // JSON [] not null: the page reduces over it
+	}
+	return &Unmatched{Clusters: clusters, Duplicates: Duplicates(vs)}, nil
 }
 
 // LinkResult says what a link did.

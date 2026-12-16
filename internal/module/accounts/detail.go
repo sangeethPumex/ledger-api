@@ -99,31 +99,53 @@ type Detail struct {
 	MonthTxns   int             `json:"month_txns"`
 	TotalTxns   int             `json:"total_txns"` // since the opening balance
 	NeedsReview int             `json:"needs_review"`
-	Series      []DayBalance    `json:"series"` // end-of-day balance, last 30 days, oldest first
+	Series      []DayBalance    `json:"series"` // end-of-day balance back to the first movement (30 days at least, 400 at most), oldest first
 	TopPayees   []Payee         `json:"top_payees"`
 	ByCategory  []CategoryTotal `json:"by_category"` // spending, last 30 days
 	Sips        []LinkedSip     `json:"sips"`
 	SipMonthly  float64         `json:"sip_monthly"`
 }
 
-const seriesDays = 30
+const (
+	seriesDays  = 30  // the window of top payees and spending by category
+	historyDays = 400 // the longest balance history the chart gets
+)
 
-// Series walks back from today's balance: the balance at the end of a day is today's minus everything that moved after that day.
-func Series(balance int64, flows []flow, now time.Time) []DayBalance {
-	out := make([]DayBalance, seriesDays)
+// Series walks back from today's balance over `days` days: the balance at the end of a day is today's minus everything that moved after
+// that day. It does not matter whether a movement came before the account's opening date: the opening balance already includes those,
+// and walking back through them is how the balance before the opening is found.
+func Series(balance int64, flows []flow, now time.Time, days int) []DayBalance {
+	out := make([]DayBalance, days)
 	today := ist.Midnight(now)
-	for i := 0; i < seriesDays; i++ {
-		day := today.AddDate(0, 0, -(seriesDays - 1 - i))
-		end := day.AddDate(0, 0, 1)
-		b := balance
-		for _, f := range flows {
-			if !f.at().Before(end) { // moved after the end of that day
-				b -= f.signedPaise()
-			}
+	perDay := map[string]int64{} // net movement per IST day
+	for _, f := range flows {
+		perDay[f.at().In(ist.Loc).Format("2006-01-02")] += f.signedPaise()
+	}
+	b := balance
+	last := today.Format("2006-01-02")
+	for d, v := range perDay {
+		if d > last { // not happened yet: today's balance does not include it
+			b -= v
 		}
-		out[i] = DayBalance{Date: day.Format("2006-01-02"), Paise: b}
+	}
+	for i := days - 1; i >= 0; i-- {
+		day := today.AddDate(0, 0, -(days - 1 - i)).Format("2006-01-02")
+		out[i] = DayBalance{Date: day, Paise: b}
+		b -= perDay[day]
 	}
 	return out
+}
+
+// historyLen is how many days the balance chart covers: back to the account's first movement, at least seriesDays, at most historyDays.
+func historyLen(flows []flow, now time.Time) int {
+	n := seriesDays
+	today := ist.Midnight(now)
+	for _, f := range flows {
+		if d := int(today.Sub(ist.Midnight(f.at())).Hours()/24) + 1; d > n {
+			n = d
+		}
+	}
+	return min(n, historyDays)
 }
 
 // MonthFlows totals money in and out since the first of the month.
@@ -216,13 +238,18 @@ func (s *Service) Detail(ctx context.Context, id bson.ObjectID, now time.Time) (
 		return nil, db.ErrNotFound
 	}
 	flows, err := db.All[flow](ctx, s.db, `SELECT type, direction, amount_paise, occurred_at, received_at, raw_vendor, upi_id, category_id, needs_review
-		FROM ledger.transactions WHERE user_id = $1 AND account_id = $2 AND received_at >= $3 ORDER BY received_at DESC LIMIT 20000`,
-		s.db.UserID, id, v.OpeningAt)
+		FROM ledger.transactions WHERE user_id = $1 AND account_id = $2 ORDER BY received_at DESC LIMIT 20000`,
+		s.db.UserID, id) // all of them, including those before the opening date: they give the balance before it
 	if err != nil {
 		return nil, err
 	}
 
-	d := &Detail{View: *v, TotalTxns: len(flows), Series: Series(v.BalancePaise, flows, now), Sips: []LinkedSip{}}
+	d := &Detail{View: *v, Series: Series(v.BalancePaise, flows, now, historyLen(flows, now)), Sips: []LinkedSip{}}
+	for _, f := range flows {
+		if !f.at().Before(v.OpeningAt) {
+			d.TotalTxns++ // "since the opening balance"
+		}
+	}
 	d.InPaise, d.OutPaise, d.MonthTxns = MonthFlows(flows, now)
 	n := now.In(ist.Loc)
 	d.MonthStart = time.Date(n.Year(), n.Month(), 1, 0, 0, 0, 0, ist.Loc).Format("2006-01-02")

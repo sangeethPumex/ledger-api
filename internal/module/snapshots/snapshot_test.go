@@ -45,6 +45,46 @@ func TestBalances(t *testing.T) {
 	}
 }
 
+func TestBalancesBeforeOpening(t *testing.T) {
+	a := bson.NewObjectID()
+	accs := []accounts.Account{{ID: a, Name: "HDFC", OpeningBalancePaise: 10000, OpeningAt: time.Date(2026, 10, 10, 12, 0, 0, 0, ist.Loc)}}
+	pre := map[bson.ObjectID]map[string]int64{a: {"2026-10-02": 500, "2026-10-05": -200, "2026-10-10": -50}} // all inside the opening balance
+	post := map[bson.ObjectID]map[string]int64{a: {"2026-10-11": 30}}
+	days := DaysBetween("2026-10-01", "2026-10-11")
+	got := BalancesWithPre(days, accs, post, pre)
+	if len(got["2026-10-01"]) != 0 {
+		t.Errorf("before the first movement the account is not shown: %+v", got["2026-10-01"])
+	}
+	// opening 10000 includes +500 -200 -50 = +250, so before any of them it was 9750
+	for day, want := range map[string]int64{"2026-10-02": 10250, "2026-10-04": 10250, "2026-10-05": 10050, "2026-10-09": 10050, "2026-10-10": 10000, "2026-10-11": 10030} {
+		if g := got[day]; len(g) != 1 || g[0].Paise != want {
+			t.Errorf("%s: %+v want %d", day, g, want)
+		}
+	}
+}
+
+func TestStocksValuedAt(t *testing.T) {
+	lots := []stocks.Lot{
+		{Symbol: "A.NS", Quantity: 10, BuyPrice: 100, BuyDate: "2026-10-05"},
+		{Symbol: "B.NS", Quantity: 2, BuyPrice: 50, BuyDate: "2026-10-05"},
+	}
+	closes := map[string]map[string]float64{"A.NS": {"2026-10-09": 120}} // Friday; nothing at the weekend
+	h, priced := StocksValuedAt(lots, "2026-10-11", closes)              // Sunday: carries Friday's close
+	if h.Invested != 110000 || h.Value != 120000+10000 || priced {       // B has no close: at cost, so not fully priced
+		t.Errorf("one lot unpriced: %+v priced %v", h, priced)
+	}
+	closes["B.NS"] = map[string]float64{"2026-10-06": 60}
+	if h, priced = StocksValuedAt(lots, "2026-10-11", closes); h.Value != 120000+12000 || !priced {
+		t.Errorf("all priced: %+v priced %v", h, priced)
+	}
+	if _, priced = StocksValuedAt(lots, "2026-10-04", closes); priced {
+		t.Error("nothing held yet must not count as priced")
+	}
+	if _, priced = StocksValuedAt(lots, "2026-12-30", closes); priced { // the last close is over ten days old
+		t.Error("a stale close must fall back to cost")
+	}
+}
+
 func TestHoldingsAt(t *testing.T) {
 	lots := []stocks.Lot{{Quantity: 10, BuyPrice: 100, BuyDate: "2026-10-05"}, {Quantity: 1, BuyPrice: 50.5, BuyDate: "2026-10-20"}}
 	if h := StocksAt(lots, "2026-10-04"); h.Invested != 0 {

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"ledger-backend/internal/ist"
 )
 
 // Yahoo prices symbols from the unofficial chart endpoint (no key). It has no batch call, so symbols go out concurrently.
@@ -134,6 +136,44 @@ func (y *Yahoo) one(ctx context.Context, symbol string) (Quote, error) {
 		name = m.ShortName
 	}
 	return Quote{Symbol: symbol, Name: name, Price: m.Price, PrevClose: m.PrevClose, FetchedAt: time.Now()}, nil
+}
+
+// History returns the daily closes (IST date -> price) from `from` to now. Days the exchange was shut are absent.
+func (y *Yahoo) History(ctx context.Context, symbol string, from time.Time) (map[string]float64, error) {
+	u := fmt.Sprintf("%s/%s?period1=%d&period2=%d&interval=1d", y.BaseURL, url.PathEscape(symbol), from.Unix(), time.Now().Add(24*time.Hour).Unix())
+	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	resp, err := y.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var j struct {
+		Chart struct {
+			Result []struct {
+				Timestamp  []int64 `json:"timestamp"`
+				Indicators struct {
+					Quote []struct {
+						Close []*float64 `json:"close"` // null on a day with no trade
+					} `json:"quote"`
+				} `json:"indicators"`
+			} `json:"result"`
+		} `json:"chart"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&j); err != nil || resp.StatusCode != 200 || len(j.Chart.Result) == 0 || len(j.Chart.Result[0].Indicators.Quote) == 0 {
+		return nil, fmt.Errorf("history %s: status %d", symbol, resp.StatusCode)
+	}
+	r := j.Chart.Result[0]
+	out := map[string]float64{}
+	for i, ts := range r.Timestamp {
+		if c := r.Indicators.Quote[0].Close; i < len(c) && c[i] != nil && *c[i] > 0 {
+			out[time.Unix(ts, 0).In(ist.Loc).Format("2006-01-02")] = *c[i]
+		}
+	}
+	return out, nil
 }
 
 func (y *Yahoo) Quotes(ctx context.Context, symbols []string) (map[string]Quote, error) {

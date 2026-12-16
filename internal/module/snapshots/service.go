@@ -63,28 +63,33 @@ func (s *Service) activity(ctx context.Context, from, to time.Time) (*activity, 
 	return &a, err
 }
 
-// deltas is each account's net movement per IST day (by arrival time) before `to`, counting only transactions on or after the account's
-// opening, the same rule as the live balance.
-func (s *Service) deltas(ctx context.Context, to time.Time) (map[bson.ObjectID]map[string]int64, error) {
-	rows, err := s.db.Query(ctx, `SELECT t.account_id, to_char(t.received_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), sum(t.signed_paise)::bigint
+// deltas is each account's net movement per IST day (by arrival time) before `to`. after counts only transactions on or after the account's
+// opening, the same rule as the live balance; before is the rest, which the opening balance already includes.
+func (s *Service) deltas(ctx context.Context, to time.Time) (after, before map[bson.ObjectID]map[string]int64, err error) {
+	rows, err := s.db.Query(ctx, `SELECT t.account_id, to_char(t.received_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), t.received_at >= a.opening_at, sum(t.signed_paise)::bigint
 		FROM ledger.accounts a
-		JOIN ledger.transactions t ON t.user_id = a.user_id AND t.account_id = a.id AND t.received_at >= a.opening_at AND t.received_at < $2
-		WHERE a.user_id = $1 GROUP BY 1, 2`, s.db.UserID, to.UTC())
+		JOIN ledger.transactions t ON t.user_id = a.user_id AND t.account_id = a.id AND t.received_at < $2
+		WHERE a.user_id = $1 GROUP BY 1, 2, 3`, s.db.UserID, to.UTC())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	out := map[bson.ObjectID]map[string]int64{}
+	after, before = map[bson.ObjectID]map[string]int64{}, map[bson.ObjectID]map[string]int64{}
 	var acc bson.ObjectID
 	var day string
+	var post bool
 	var net int64
-	_, err = pgx.ForEachRow(rows, []any{&acc, &day, &net}, func() error {
-		if out[acc] == nil {
-			out[acc] = map[string]int64{}
+	_, err = pgx.ForEachRow(rows, []any{&acc, &day, &post, &net}, func() error {
+		m := before
+		if post {
+			m = after
 		}
-		out[acc][day] = net
+		if m[acc] == nil {
+			m[acc] = map[string]int64{}
+		}
+		m[acc][day] = net
 		return nil
 	})
-	return out, err
+	return after, before, err
 }
 
 func midnight(day string) time.Time {
@@ -120,11 +125,15 @@ func (s *Service) history(ctx context.Context, days []string) ([]Snapshot, error
 	if err != nil {
 		return nil, err
 	}
-	dl, err := s.deltas(ctx, end)
+	dl, pre, err := s.deltas(ctx, end)
 	if err != nil {
 		return nil, err
 	}
-	bal := Balances(days, accs, dl)
+	bal := BalancesWithPre(days, accs, dl, pre)
+	closes, err := s.stocks.Closes(ctx, stocks.Symbols(lots))
+	if err != nil {
+		log.Printf("snapshots: stock closes: %v (valuing stocks at cost)", err)
+	}
 
 	other := Holding{Invested: toPaise(prof.Other.Invested), Value: toPaise(prof.Other.Current)}
 	mfProfile := Holding{Invested: toPaise(prof.MF.Invested), Value: toPaise(prof.MF.Current)}
@@ -139,9 +148,13 @@ func (s *Service) history(ctx context.Context, days []string) ([]Snapshot, error
 			continue
 		}
 		sn := Snapshot{
-			Date: d, Accounts: bal[d], Stocks: StocksAt(lots, d), MF: FundsAt(fs, d), Other: other,
+			Date: d, Accounts: bal[d], MF: FundsAt(fs, d), Other: other,
 			Spent: act.spent[d].paise, SpentMonth: month, SpendTxns: act.spent[d].n, Income: act.income[d].paise, CardPayments: act.card[d].paise,
 			Valuation: ValuedCost, Source: SourceBackfill, UpdatedAt: time.Now().UTC(),
+		}
+		var priced bool
+		if sn.Stocks, priced = StocksValuedAt(lots, d, closes); priced {
+			sn.Valuation = ValuedStocks
 		}
 		if sn.Accounts == nil {
 			sn.Accounts = []AccountBal{}
@@ -357,7 +370,16 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 		return err
 	}
 	if first != "" && first <= yday {
-		if _, err := s.Backfill(ctx, first, yday, false, now); err != nil {
+		// New closes from Yahoo: rebuild the days that were built without them. Never fatal: without prices stocks stay at cost.
+		lots, err := s.stocks.Lots(ctx)
+		if err != nil {
+			return err
+		}
+		fresh, err := s.stocks.SyncPrices(ctx, lots, now)
+		if err != nil {
+			log.Printf("snapshots: stock prices: %v", err)
+		}
+		if _, err := s.Backfill(ctx, first, yday, fresh, now); err != nil {
 			return err
 		}
 		y, err := s.Range(ctx, yday, yday)

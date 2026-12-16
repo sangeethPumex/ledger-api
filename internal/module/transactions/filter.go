@@ -70,7 +70,8 @@ func (f Filter) Where(userID int64) (string, []any) {
 		add("vendor_id IS NULL AND type NOT IN ('transfer', 'card_bill_payment') AND ledger.vendor_key(raw_vendor, upi_id) = ANY($%d)", f.VendorKeys)
 	}
 	if f.Q != "" {
-		add("(raw_vendor ILIKE $%[1]d OR upi_id ILIKE $%[1]d)", db.Like(f.Q))
+		// Also the saved vendor's name: "Swiggy Instamart" is what you remember, the bank printed something else.
+		add("(raw_vendor ILIKE $%[1]d OR upi_id ILIKE $%[1]d OR EXISTS (SELECT 1 FROM ledger.vendors v WHERE v.user_id = t.user_id AND v.id = t.vendor_id AND v.name ILIKE $%[1]d))", db.Like(f.Q))
 	}
 	if f.Type != "" {
 		add("type = $%d", f.Type)
