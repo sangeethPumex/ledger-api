@@ -36,7 +36,7 @@ func TestOverview(t *testing.T) {
 	add("expense", 840000, 2, nil, "Cafe", "", false)
 	add("expense", 900000, 3, nil, "", "x@upi", true)
 	add("transfer", 5000000, 3, nil, "Self", "", false) // not spending
-	add("expense", 7000, 400, nil, "Old", "", false)    // a year ago, for the inflation comparison
+	add("expense", 7000, 130, nil, "Old", "", false)    // 3 to 6 months back, for the inflation comparison
 
 	o, err := NewService(d).Overview(ctx, at)
 	if err != nil {
@@ -45,7 +45,7 @@ func TestOverview(t *testing.T) {
 	if o.Pace.MonthPaise == 0 || o.Pace.PrevMonthPaise == 0 || len(o.Movers) != 1 || o.Movers[0].Name != "Uncategorised" {
 		t.Errorf("pace %+v movers %+v", o.Pace, o.Movers)
 	}
-	if len(o.Inflation.Movers) > 1 {
+	if len(o.Inflation.Movers) != 1 || o.Inflation.Movers[0].PrevPaise != 7000 {
 		t.Errorf("inflation %+v", o.Inflation.Movers)
 	}
 	if len(o.Recurring) != 1 || o.Recurring[0].Name != "Netflix" || o.Recurring[0].Count != 4 || o.MonthlyPaise != 64900 {
@@ -62,7 +62,7 @@ func TestOverview(t *testing.T) {
 	for _, b := range o.Patterns.Weekdays {
 		count += b.Count
 	}
-	if count != 10 { // the transfer is not spending, and the year-old spend is outside the window
+	if count != 10 { // the transfer is not spending, and the 130-day-old spend is outside the window
 		t.Errorf("patterns counted %d spends, want 10", count)
 	}
 }
