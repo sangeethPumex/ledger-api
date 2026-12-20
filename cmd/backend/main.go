@@ -25,6 +25,7 @@ import (
 	"ledger-backend/internal/module/alerts"
 	"ledger-backend/internal/module/brainjogger"
 	"ledger-backend/internal/module/budgets"
+	"ledger-backend/internal/module/cardrsvp"
 	"ledger-backend/internal/module/cards"
 	"ledger-backend/internal/module/categories"
 	"ledger-backend/internal/module/copilot"
@@ -165,6 +166,8 @@ func main() {
 	root.Handle("/finance/api/", http.StripPrefix("/finance/api", middleware.BySession(sessions.UserID, handlers)))
 	root.HandleFunc("POST /finance/api/auth/login", sessions.Login)
 	root.HandleFunc("POST /finance/api/auth/logout", sessions.Logout)
+	// The public wedding site posts guests' replies here, so no sign-in. Reading them needs one (GET /card-rsvps).
+	root.HandleFunc("POST /finance/api/public/card-rsvp", cardrsvp.NewService(pool).Submit)
 
 	log.Printf("listening on :%s for %d user(s)", port, len(users))
 	fatalf("%v", http.ListenAndServe(":"+port, cwlog.Requests(root)))
@@ -313,6 +316,7 @@ func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client,
 
 	planner.RegisterRoutes(mux, plannerDB, plannerFiles, plannerPerson(u), team, linkSvc.CleanUp) // shared data, so not in this user's cache
 	weddinglinks.RegisterRoutes(mux, linkSvc, func() { cache.Clear(); copSvc.Invalidate() }, auth)
+	cardrsvp.RegisterRoutes(mux, cardrsvp.NewService(d.Pool), auth) // shared by everyone, like the planner
 
 	return mux
 }
