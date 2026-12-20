@@ -166,7 +166,7 @@ func main() {
 	root.Handle("/finance/api/", http.StripPrefix("/finance/api", middleware.BySession(sessions.UserID, handlers)))
 	root.HandleFunc("POST /finance/api/auth/login", sessions.Login)
 	root.HandleFunc("POST /finance/api/auth/logout", sessions.Logout)
-	// The public wedding site posts guests' replies here, so no sign-in. Reading them needs one (GET /card-rsvps).
+	// The public wedding and reception sites post guests' replies here, so no sign-in. Reading them needs one (GET /card-rsvps).
 	root.HandleFunc("POST /finance/api/public/card-rsvp", cardrsvp.NewService(pool).Submit)
 
 	log.Printf("listening on :%s for %d user(s)", port, len(users))

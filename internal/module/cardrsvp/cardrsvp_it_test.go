@@ -40,6 +40,10 @@ func TestRoutes(t *testing.T) {
 		t.Fatal("amending must change the row:", got)
 	}
 	call("POST", "/public/card-rsvp", `{"id":"`+id+`"}`, 400)
+	call("POST", "/public/card-rsvp", `{"id":"`+id+`","event":"reception","name":"Asha","attending":"no"}`, 200)
+	if got := call("GET", "/card-rsvps", "", 200); !strings.Contains(got, `"event":"reception"`) {
+		t.Fatal("event not saved:", got)
+	}
 	call("DELETE", "/card-rsvps/"+id, "", 200)
 	if got := call("GET", "/card-rsvps", "", 200); strings.Contains(got, id) {
 		t.Fatal("not deleted:", got)

@@ -1,4 +1,4 @@
-// Package cardrsvp takes replies to the invitation card: the public wedding site sends them, signed-in people read them.
+// Package cardrsvp takes replies to the invitation cards: the public wedding and reception sites send them, signed-in people read them.
 package cardrsvp
 
 import (
@@ -30,6 +30,7 @@ func NewService(pool *pgxpool.Pool) *Service { return &Service{pool} }
 // Reply is one card. Guests counts everyone coming, the signer included; GuestNames are the others.
 type Reply struct {
 	ID         string    `json:"id" db:"id"`
+	Event      string    `json:"event" db:"event"` // "wedding" or "reception"
 	Name       string    `json:"name" db:"name"`
 	Attending  bool      `json:"attending" db:"attending"`
 	Guests     int       `json:"guests" db:"guests"`
@@ -40,6 +41,7 @@ type Reply struct {
 
 type input struct {
 	ID         string   `json:"id"`
+	Event      string   `json:"event"` // "wedding" or "reception"; the wedding site may leave it out
 	Name       string   `json:"name"`
 	Attending  string   `json:"attending"` // "yes" or "no"
 	Guests     int      `json:"guests"`
@@ -49,10 +51,15 @@ type input struct {
 func goodName(s string) bool { return s != "" && utf8.RuneCountInString(s) <= maxName }
 
 func (in input) reply() (Reply, error) {
-	out := Reply{ID: in.ID, Name: strings.TrimSpace(in.Name), Attending: in.Attending == "yes", GuestNames: []string{}}
+	if in.Event == "" {
+		in.Event = "wedding"
+	}
+	out := Reply{ID: in.ID, Event: in.Event, Name: strings.TrimSpace(in.Name), Attending: in.Attending == "yes", GuestNames: []string{}}
 	switch {
 	case in.ID == "" || len(in.ID) > 64:
 		return out, errors.New("id is not valid")
+	case in.Event != "wedding" && in.Event != "reception":
+		return out, errors.New(`event must be "wedding" or "reception"`)
 	case !goodName(out.Name):
 		return out, errors.New("a name of up to 100 characters is required")
 	case in.Attending != "yes" && in.Attending != "no":
@@ -82,11 +89,11 @@ var errFull = errors.New("no room for more replies")
 
 // save adds a reply, or changes the one with the same id.
 func (s *Service) save(ctx context.Context, r Reply) error {
-	tag, err := s.pool.Exec(ctx, `INSERT INTO planner.card_rsvps (id, name, attending, guests, guest_names)
-		SELECT $1::text, $2::text, $3::boolean, $4::integer, $5::text[]
+	tag, err := s.pool.Exec(ctx, `INSERT INTO planner.card_rsvps (id, name, attending, guests, guest_names, event)
+		SELECT $1::text, $2::text, $3::boolean, $4::integer, $5::text[], $7::text
 		WHERE (SELECT count(*) FROM planner.card_rsvps) < $6 OR EXISTS (SELECT 1 FROM planner.card_rsvps WHERE id = $1)
 		ON CONFLICT (id) DO UPDATE SET name = excluded.name, attending = excluded.attending, guests = excluded.guests,
-			guest_names = excluded.guest_names, updated_at = now()`, r.ID, r.Name, r.Attending, r.Guests, r.GuestNames, maxReplies)
+			guest_names = excluded.guest_names, updated_at = now()`, r.ID, r.Name, r.Attending, r.Guests, r.GuestNames, maxReplies, r.Event)
 	if err == nil && tag.RowsAffected() == 0 {
 		return errFull
 	}
@@ -94,7 +101,7 @@ func (s *Service) save(ctx context.Context, r Reply) error {
 }
 
 func (s *Service) list(ctx context.Context) ([]Reply, error) {
-	rows, err := s.pool.Query(ctx, `SELECT id, name, attending, guests, guest_names, created_at, updated_at
+	rows, err := s.pool.Query(ctx, `SELECT id, event, name, attending, guests, guest_names, created_at, updated_at
 		FROM planner.card_rsvps ORDER BY updated_at DESC, id`)
 	if err != nil {
 		return nil, err
@@ -106,7 +113,7 @@ func (s *Service) list(ctx context.Context) ([]Reply, error) {
 	return out, err
 }
 
-// Submit is the one route that needs no sign-in: the wedding site posts a guest's reply to it. It never reads anything back.
+// Submit is the one route that needs no sign-in: the invitation sites post a guest's reply to it. It never reads anything back.
 func (s *Service) Submit(w http.ResponseWriter, r *http.Request) {
 	var in input
 	if !httpx.Decode(w, r, &in) {

@@ -15,7 +15,12 @@ func TestReply(t *testing.T) {
 	if err != nil || no.Attending || no.Guests != 0 || len(no.GuestNames) != 0 {
 		t.Fatal("a decline brings nobody", no, err)
 	}
+	rec, err := input{ID: "a", Event: "reception", Name: "Asha", Attending: "no"}.reply()
+	if err != nil || rec.Event != "reception" || ok.Event != "wedding" {
+		t.Fatal("event must be kept, and default to the wedding", rec, ok, err)
+	}
 	for name, bad := range map[string]input{
+		"unknown event":  {ID: "a", Event: "party", Name: "A", Attending: "no"},
 		"no id":          {Name: "A", Attending: "no"},
 		"blank name":     {ID: "a", Name: "  ", Attending: "no"},
 		"long name":      {ID: "a", Name: strings.Repeat("a", 101), Attending: "no"},
