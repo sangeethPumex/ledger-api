@@ -1,6 +1,7 @@
 package alerts
 
 import (
+	"ledger-backend/internal/activity"
 	"context"
 	"fmt"
 	"github.com/jackc/pgx/v5"
@@ -248,6 +249,9 @@ func (s *Service) Run(ctx context.Context, every time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			if !activity.Allow(true) { // price alerts must fire with the app closed, so they ride the hourly beat
+				continue
+			}
 			rctx, cancel := context.WithTimeout(ctx, time.Minute)
 			done := cwlog.Job(ctx, "alerts")
 			_, err := s.Refresh(rctx, time.Now())

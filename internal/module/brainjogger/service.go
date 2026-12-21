@@ -1,6 +1,7 @@
 package brainjogger
 
 import (
+	"ledger-backend/internal/activity"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -226,9 +227,11 @@ func (s *Service) Run(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
-		done := cwlog.Job(ctx, "reminders")
-		s.Tick(ctx, time.Now())
-		done(nil)
+		if activity.Allow(true) { // reminders must fire with the app closed, so they ride the hourly beat
+			done := cwlog.Job(ctx, "reminders")
+			s.Tick(ctx, time.Now())
+			done(nil)
+		}
 		select {
 		case <-ctx.Done():
 			return

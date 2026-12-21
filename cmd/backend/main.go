@@ -1,6 +1,7 @@
 package main
 
 import (
+	"ledger-backend/internal/activity"
 	"context"
 	"errors"
 	"github.com/jackc/pgx/v5"
@@ -129,13 +130,20 @@ func main() {
 	// The wedding planner still lives in MongoDB; without MONGODB_URI its pages answer 503.
 	plannerDB, err := openMongo(os.Getenv("MONGODB_URI"), envOr("MONGODB_DB", "wedding"))
 	check(err)
-	pool, err := db.Open(ctx, mustEnv("DATABASE_URL"), cwlog.Postgres())
+	// A database that is down is waited for (no deadline), not a reason to exit and restart in a loop.
+	pool, err := db.OpenWait(context.Background(), mustEnv("DATABASE_URL"), cwlog.Postgres())
 	check(err)
+	neon, err := db.OpenWait(context.Background(), mustEnv("NEON_AUTH_DATABASE_URL")) // only neon_auth.* lives there
+	check(err)
+	cancel()
+	ctx, cancel = context.WithTimeout(context.Background(), 60*time.Second) // the wait above must not eat the setup budget
+	defer cancel()
 	check(db.Migrate(ctx, pool))
 
 	// Every user gets their own services, caches and background jobs over the shared database; the session picks which set answers.
 	// People are rows of ledger.users, signing in through Neon Auth (see cmd/setlogin). A change to that table needs a restart.
-	sessions := auth.New(pool, mustEnv("NEON_AUTH_URL"))
+	sessions := auth.New(pool, neon, mustEnv("NEON_AUTH_URL"))
+	ing := &raw_transactions.Ingest{Token: os.Getenv("INGEST_TOKEN"), Pool: pool}
 	rows, err := pool.Query(ctx, `SELECT id, name, holder, parse_hint, planner_id FROM ledger.users ORDER BY id`)
 	check(err)
 	users, err := pgx.CollectRows(rows, pgx.RowToStructByPos[user])
@@ -150,7 +158,7 @@ func main() {
 	var members []member
 	handlers := map[int64]http.Handler{}
 	for _, u := range users {
-		api := build(ctx, db.For(pool, u.ID), u, chatLLM, parseLLM, store, plannerDB, plannerFiles, team, yahooURL)
+		api := build(ctx, db.For(pool, u.ID), u, chatLLM, parseLLM, store, plannerDB, plannerFiles, team, yahooURL, ing)
 		members = append(members, member{u.Name, api})
 		own := http.NewServeMux()
 		all := func() []member { return members }
@@ -165,6 +173,7 @@ func main() {
 	// Every endpoint lives under /finance/api, e.g. /finance/api/transactions.
 	root := http.NewServeMux()
 	root.Handle("/finance/api/", http.StripPrefix("/finance/api", middleware.BySession(sessions.UserID, handlers)))
+	root.Handle("POST /internal/raw-messages", ing) // ledger-api forwards each SMS here; not under the signed-in API
 	root.HandleFunc("POST /finance/api/auth/login", sessions.Login)
 	root.HandleFunc("POST /finance/api/auth/logout", sessions.Logout)
 	// The public wedding and reception sites post guests' replies here, so no sign-in. Reading them needs one (GET /card-rsvps).
@@ -204,7 +213,7 @@ func plannerPerson(u user) planner.Person {
 }
 
 // build wires every module over one user's rows and returns their API.
-func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client, store *vehicles.Store, plannerDB *mongo.Database, plannerFiles planner.Files, team []planner.Person, yahooURL string) http.Handler {
+func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client, store *vehicles.Store, plannerDB *mongo.Database, plannerFiles planner.Files, team []planner.Person, yahooURL string, ing *raw_transactions.Ingest) http.Handler {
 	// The slowest pages answer from memory for a short while. Any write through the API or a newly parsed transaction empties it.
 	cache := middleware.NewCache(45*time.Second, "/dashboard", "/dashboard/daily", "/dashboard/networth", "/insights", "/insights/patterns")
 	auth := cache.Wrap                                   // the session was checked by middleware.BySession, before any cache is read
@@ -258,12 +267,14 @@ func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client,
 	// Parse messages as ledger-api inserts them; sequential, so one LLM call at a time.
 	// The watcher fires once at start, which catches up anything missed while we were down.
 	trigger := make(chan struct{}, 1)
-	go rawSvc.WatchInserts(jobs, func() {
+	parseSoon := func() {
 		select {
 		case trigger <- struct{}{}:
 		default: // a pass is already queued; it will pick this one up too
 		}
-	})
+	}
+	ing.Register(u.ID, raw_transactions.Target{Svc: rawSvc, Parse: parseSoon})
+	go rawSvc.WatchInserts(jobs, parseSoon)
 	go func() {
 		if n, err := rawSvc.RetryFailed(jobs); err != nil {
 			log.Printf("retry failed: %v", err)
@@ -275,6 +286,9 @@ func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client,
 			select {
 			case <-trigger:
 			case <-retry.C:
+				if !activity.Allow(false) {
+					continue
+				}
 				if n, err := rawSvc.RetryTransient(jobs); err != nil {
 					log.Printf("retry transient: %v", err)
 				} else if n > 0 {

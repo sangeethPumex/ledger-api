@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/jackc/pgx/v5/pgtype"
 	"io/fs"
+	"log"
 	"strings"
 	"time"
 
@@ -32,8 +33,10 @@ func For(pool *pgxpool.Pool, userID int64) *DB { return &DB{pool, userID} }
 func Open(ctx context.Context, url string, trace ...pgx.QueryTracer) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
-		return nil, errors.New("DATABASE_URL is not a valid connection string") // the parse error can echo the password
+		return nil, ErrBadURL
 	}
+	cfg.MaxConns, cfg.MinConns = 10, 1
+	cfg.MaxConnLifetime, cfg.MaxConnIdleTime, cfg.HealthCheckPeriod = 30*time.Minute, 5*time.Minute, time.Minute
 	if len(trace) > 0 {
 		cfg.ConnConfig.Tracer = trace[0]
 	}
@@ -52,6 +55,26 @@ func Open(ctx context.Context, url string, trace ...pgx.QueryTracer) (*pgxpool.P
 		return nil, err
 	}
 	return pool, nil
+}
+
+// ErrBadURL is a connection string that does not parse. The parse error itself can echo the password, so it is not kept.
+var ErrBadURL = errors.New("the database URL is not a valid connection string")
+
+// OpenWait is Open that waits out a database that is down, trying again with a growing pause (1s up to 30s), so an outage is
+// not a restart loop. A URL that cannot be parsed fails at once; ctx ends the wait.
+func OpenWait(ctx context.Context, url string, trace ...pgx.QueryTracer) (*pgxpool.Pool, error) {
+	for wait := time.Second; ; wait = min(wait*2, 30*time.Second) {
+		pool, err := Open(ctx, url, trace...)
+		if err == nil || errors.Is(err, ErrBadURL) {
+			return pool, err
+		}
+		log.Printf("database not reachable, trying again in %s: %v", wait, err)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+	}
 }
 
 // ForName is the pool as the user with this name, for the command-line tools.

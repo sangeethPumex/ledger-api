@@ -36,7 +36,7 @@ func TestWeddingMoney(t *testing.T) {
 	}
 	me := planner.Person{ID: bson.NewObjectID(), Name: "Me"}
 	llm := nim.New("http://127.0.0.1:1", "none", "none")
-	members := []member{{"Me", build(ctx, d, user{ID: d.UserID, Name: "smoke", Holder: "TEST"}, llm, llm, nil, mdb, nil, []planner.Person{me}, "http://127.0.0.1:1")}}
+	members := []member{{"Me", build(ctx, d, user{ID: d.UserID, Name: "smoke", Holder: "TEST"}, llm, llm, nil, mdb, nil, []planner.Person{me}, "http://127.0.0.1:1", nil)}}
 	all := func() []member { return members }
 	get := func(h http.Handler) string {
 		w := httptest.NewRecorder()

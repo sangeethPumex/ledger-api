@@ -1,6 +1,7 @@
 package vehicles
 
 import (
+	"ledger-backend/internal/activity"
 	"context"
 	"errors"
 	"fmt"
@@ -413,14 +414,16 @@ func (s *Service) Run(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
-		rctx, cancel := context.WithTimeout(ctx, time.Minute)
-		done := cwlog.Job(ctx, "vehicle-reminders")
-		err := s.Remind(rctx, time.Now())
-		done(err)
-		if err != nil {
-			log.Printf("vehicles: reminders: %v", err)
+		if activity.Allow(false) {
+			rctx, cancel := context.WithTimeout(ctx, time.Minute)
+			done := cwlog.Job(ctx, "vehicle-reminders")
+			err := s.Remind(rctx, time.Now())
+			done(err)
+			if err != nil {
+				log.Printf("vehicles: reminders: %v", err)
+			}
+			cancel()
 		}
-		cancel()
 		select {
 		case <-ctx.Done():
 			return

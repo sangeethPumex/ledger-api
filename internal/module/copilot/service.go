@@ -1,6 +1,7 @@
 package copilot
 
 import (
+	"ledger-backend/internal/activity"
 	"context"
 	"github.com/jackc/pgx/v5"
 	"ledger-backend/internal/db"
@@ -519,14 +520,16 @@ func (s *Service) Run(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
-		tctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		done := cwlog.Job(ctx, "copilot")
-		err := s.Tick(tctx, time.Now())
-		done(err)
-		if err != nil {
-			log.Printf("copilot: %v", err)
+		if activity.Allow(false) {
+			tctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			done := cwlog.Job(ctx, "copilot")
+			err := s.Tick(tctx, time.Now())
+			done(err)
+			if err != nil {
+				log.Printf("copilot: %v", err)
+			}
+			cancel()
 		}
-		cancel()
 		select {
 		case <-ctx.Done():
 			return

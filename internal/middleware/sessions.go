@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"ledger-backend/internal/activity"
 	"context"
 	"log"
 	"net/http"
@@ -20,6 +21,7 @@ func BySession(userOf func(context.Context, string) (int64, bool, error), users 
 				return
 			}
 			if found {
+				activity.Touch()
 				hit = users[id]
 			}
 		}

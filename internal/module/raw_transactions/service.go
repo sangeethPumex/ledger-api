@@ -1,6 +1,7 @@
 package raw_transactions
 
 import (
+	"ledger-backend/internal/activity"
 	"context"
 	"log"
 	"time"
@@ -60,17 +61,20 @@ func (s *Service) ids(ctx context.Context, statuses []string, limit int64) ([]bs
 
 // WatchInserts calls onInsert once at the start and then whenever a message newer than the last one seen is waiting.
 //
-// ponytail: it polls, because Neon's pooled connections cannot LISTEN. Move to LISTEN/NOTIFY on a direct connection if a
-// half-minute delay ever matters.
+// It is only the fallback now: POST /internal/raw-messages triggers parsing the moment ledger-api forwards a message, so this
+// catches rows that arrived any other way (a backfill, a push that was lost).
 func (s *Service) WatchInserts(ctx context.Context, onInsert func()) {
 	var seen time.Time
 	onInsert()
-	for t := time.NewTicker(30 * time.Second); ; {
+	for t := time.NewTicker(10 * time.Minute); ; {
 		select {
 		case <-ctx.Done():
 			t.Stop()
 			return
 		case <-t.C:
+		}
+		if !activity.Allow(false) { // closed app: messages wait in the table until the next visit
+			continue
 		}
 		var newest *time.Time
 		if err := s.db.QueryRow(ctx, `SELECT max(received_at) FROM ledger.raw_transactions WHERE user_id = $1 AND status = $2`,
@@ -89,14 +93,16 @@ const KeepFor = 5 * 24 * time.Hour
 // Sweep deletes messages older than KeepFor every interval, until ctx ends. Pending and failed ones are kept: they are not parsed yet.
 func (s *Service) Sweep(ctx context.Context, interval time.Duration) {
 	for {
-		done := cwlog.Job(ctx, "raw-sweep")
-		r, err := s.db.Exec(ctx, `DELETE FROM ledger.raw_transactions WHERE user_id = $1 AND received_at < $2 AND status NOT IN ($3, $4)`,
-			s.db.UserID, time.Now().Add(-KeepFor), StatusPending, StatusFailed)
-		done(err)
-		if err != nil {
-			log.Printf("raw sweep: %v", err)
-		} else if r.RowsAffected() > 0 {
-			log.Printf("raw sweep: removed %d messages", r.RowsAffected())
+		if activity.Allow(false) {
+			done := cwlog.Job(ctx, "raw-sweep")
+			r, err := s.db.Exec(ctx, `DELETE FROM ledger.raw_transactions WHERE user_id = $1 AND received_at < $2 AND status NOT IN ($3, $4)`,
+				s.db.UserID, time.Now().Add(-KeepFor), StatusPending, StatusFailed)
+			done(err)
+			if err != nil {
+				log.Printf("raw sweep: %v", err)
+			} else if r.RowsAffected() > 0 {
+				log.Printf("raw sweep: removed %d messages", r.RowsAffected())
+			}
 		}
 		select {
 		case <-ctx.Done():

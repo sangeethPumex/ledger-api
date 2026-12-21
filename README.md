@@ -97,8 +97,11 @@ VALUES ('me', 'NAME ON BANK ACCOUNT', sha256(convert_to('<phone ingest key>', 'U
 
 | Variable | Required | Meaning |
 |---|---|---|
-| `DATABASE_URL` | yes | Postgres connection string |
+| `DATABASE_URL` | yes | Postgres connection string for the app's data. The server waits for the database at start instead of exiting |
 | `NEON_AUTH_URL` | yes | The Neon Auth base URL of the same branch |
+| `NEON_AUTH_DATABASE_URL` | yes | Connection string of the Neon database that holds the `neon_auth` schema (sessions, accounts). Separate from `DATABASE_URL` once the app's data lives elsewhere |
+| `INGEST_TOKEN` | for SMS ingest | Shared secret ledger-api sends in `X-Ingest-Token` to `POST /internal/raw-messages`. Unset: that endpoint answers 503 |
+| `SLEEP_WHEN_IDLE` | no | `1` only on a database billed by awake time (Neon): background jobs then run only while the app is in use |
 | `PORT` | yes | HTTP port (the Dockerfile exposes 8081) |
 | `GEMINI_MIN_GAP_SECONDS` | no | Spacing between Gemini parse calls (default 6, decimals allowed). Lower it only if your Gemini rate limit allows |
 | `KRUTRIM_API_KEY` | no | parse messages with Krutrim (OpenAI-style) instead of Gemini; `KRUTRIM_MODEL` (default `Meta-Llama-3.3-70B-Instruct`) and `KRUTRIM_MIN_GAP_SECONDS` (default 6) tune it |
@@ -119,6 +122,8 @@ GEMINI_API_KEY=...
 GEMINI_MODEL=gemini-2.5-flash
 
 DATABASE_URL=postgres://<user>:<password>@<host>/<database>?sslmode=require
+NEON_AUTH_DATABASE_URL=postgres://<user>:<password>@<neon host>/<database>?sslmode=require
+INGEST_TOKEN=<long random string>
 NEON_AUTH_URL=https://<endpoint>.neonauth.<region>.aws.neon.tech/<database>/auth
 ```
 
@@ -208,7 +213,10 @@ The image is a small static binary on Alpine and runs as a non-root user. Settin
 
 ## Deploying
 
-- Set `DATABASE_URL`. The server applies pending migrations at startup and exits if the database is unreachable.
+- Set `DATABASE_URL`, `NEON_AUTH_DATABASE_URL` and `INGEST_TOKEN`. The server applies pending migrations at startup; an unreachable database is waited for (retry, 1 s growing to 30 s), not a crash.
+- On the EC2 host, [deploy/run.sh](deploy/run.sh) runs the container on network `appnet` (where Postgres `pg` lives) with the port bound to `127.0.0.1:8081`, reading its settings from `/etc/finance/backend.env` (template: [deploy/backend.env.example](deploy/backend.env.example)).
+- nginx must also forward `POST /internal/raw-messages` to the backend; ledger-api calls it over HTTPS.
+- `go run ./cmd/backfillraw` copies pending SMS left in the old database (`OLD_NEON_URL`) into `DATABASE_URL`; add `-apply` to write.
 - Put a reverse proxy (nginx) in front and forward to `127.0.0.1:$PORT`.
 - A **502 from nginx** means the process is not running or the port does not match. Check `ss -ltnp | grep <PORT>` and the process logs. A missing variable or an unreachable database stops the server at startup with a clear message.
 

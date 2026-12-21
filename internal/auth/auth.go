@@ -1,5 +1,5 @@
-// Package auth signs people in with Neon Auth (Better Auth). Passwords and sessions live in schema neon_auth of the same
-// database; ledger.users.auth_user_id says whose rows an account may see. Sign-up is open on Neon Auth, so an unlinked
+// Package auth signs people in with Neon Auth (Better Auth). Passwords and sessions live in schema neon_auth of the Neon
+// database (NEON_AUTH_DATABASE_URL), apart from the app's own; ledger.users.auth_user_id says whose rows an account may see. Sign-up is open on Neon Auth, so an unlinked
 // account gets nothing.
 package auth
 
@@ -26,15 +26,16 @@ import (
 var ErrDenied = errors.New("wrong username, email or password")
 
 type Service struct {
-	pool    *pgxpool.Pool
+	pool    *pgxpool.Pool // the app's own database (ledger.users)
+	neon    *pgxpool.Pool // the Neon Auth database (neon_auth.*): a different server, so nothing here can join across the two
 	url     string
 	client  *http.Client
 	limiter limiter
 }
 
-// New takes the branch's Neon Auth base URL.
-func New(pool *pgxpool.Pool, neonURL string) *Service {
-	return &Service{pool: pool, url: strings.TrimRight(neonURL, "/"), client: &http.Client{Timeout: 20 * time.Second}}
+// New takes the app pool, the Neon Auth database pool and Neon Auth's base URL.
+func New(pool, neon *pgxpool.Pool, neonURL string) *Service {
+	return &Service{pool: pool, neon: neon, url: strings.TrimRight(neonURL, "/"), client: &http.Client{Timeout: 20 * time.Second}}
 }
 
 // Account is a Neon Auth reply to a sign-in or sign-up.
@@ -97,9 +98,12 @@ func (s *Service) CheckPassword(ctx context.Context, email, password string) (Ac
 func (s *Service) SignIn(ctx context.Context, login, password string) (token, name string, err error) {
 	email := login
 	if !strings.Contains(login, "@") {
-		err = s.pool.QueryRow(ctx, `SELECT a.email FROM ledger.users u JOIN neon_auth."user" a ON a.id::text = u.auth_user_id
-			WHERE u.name = lower($1)`, login).Scan(&email)
-		if errors.Is(err, pgx.ErrNoRows) {
+		var authID *string
+		err = s.pool.QueryRow(ctx, `SELECT auth_user_id FROM ledger.users WHERE name = lower($1)`, login).Scan(&authID)
+		if err == nil && authID != nil {
+			err = s.neon.QueryRow(ctx, `SELECT email FROM neon_auth."user" WHERE id::text = $1`, *authID).Scan(&email)
+		}
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && authID == nil) {
 			return "", "", ErrDenied
 		} else if err != nil {
 			return "", "", err
@@ -119,11 +123,17 @@ func (s *Service) SignIn(ctx context.Context, login, password string) (token, na
 
 // UserID says whose session token this is.
 func (s *Service) UserID(ctx context.Context, token string) (int64, bool, error) {
-	var id int64
-	err := s.pool.QueryRow(ctx, `SELECT u.id FROM neon_auth.session s
+	var authID string
+	err := s.neon.QueryRow(ctx, `SELECT a.id::text FROM neon_auth.session s
 		JOIN neon_auth."user" a ON a.id = s."userId"
-		JOIN ledger.users u ON u.auth_user_id = a.id::text
-		WHERE s.token = $1 AND s."expiresAt" > now() AND a.banned IS NOT TRUE`, token).Scan(&id)
+		WHERE s.token = $1 AND s."expiresAt" > now() AND a.banned IS NOT TRUE`, token).Scan(&authID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	} else if err != nil {
+		return 0, false, err
+	}
+	var id int64
+	err = s.pool.QueryRow(ctx, `SELECT id FROM ledger.users WHERE auth_user_id = $1`, authID).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, nil
 	}
@@ -132,7 +142,7 @@ func (s *Service) UserID(ctx context.Context, token string) (int64, bool, error)
 
 // End removes a session.
 func (s *Service) End(ctx context.Context, token string) error {
-	_, err := s.pool.Exec(ctx, `DELETE FROM neon_auth.session WHERE token = $1`, token)
+	_, err := s.neon.Exec(ctx, `DELETE FROM neon_auth.session WHERE token = $1`, token)
 	return err
 }
 

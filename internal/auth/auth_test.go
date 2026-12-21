@@ -22,7 +22,7 @@ func TestCall(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	s := New(nil, srv.URL+"/db/auth/")
+	s := New(nil, nil, srv.URL+"/db/auth/")
 	if a, err := s.CheckPassword(context.Background(), "a@b.c", "p"); err != nil || a.Token != "t" || a.User.ID != "u" {
 		t.Fatal(a, err)
 	}

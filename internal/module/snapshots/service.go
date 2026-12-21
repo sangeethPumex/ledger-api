@@ -1,6 +1,7 @@
 package snapshots
 
 import (
+	appuse "ledger-backend/internal/activity"
 	"context"
 	"github.com/jackc/pgx/v5"
 	"ledger-backend/internal/db"
@@ -404,14 +405,16 @@ func (s *Service) Run(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
-		tctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		done := cwlog.Job(ctx, "snapshots")
-		err := s.Tick(tctx, time.Now())
-		done(err)
-		if err != nil {
-			log.Printf("snapshots: %v", err)
+		if appuse.Allow(false) {
+			tctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			done := cwlog.Job(ctx, "snapshots")
+			err := s.Tick(tctx, time.Now())
+			done(err)
+			if err != nil {
+				log.Printf("snapshots: %v", err)
+			}
+			cancel()
 		}
-		cancel()
 		select {
 		case <-ctx.Done():
 			return

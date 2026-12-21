@@ -28,8 +28,8 @@ func main() {
 	email := flag.String("email", "", "the email to sign in with")
 	flag.Parse()
 	_ = godotenv.Load(".env")
-	if *name == "" || !strings.Contains(*email, "@") || os.Getenv("NEON_AUTH_URL") == "" || os.Getenv("DATABASE_URL") == "" {
-		log.Fatal("need -user, -email, and NEON_AUTH_URL and DATABASE_URL in the environment or .env")
+	if *name == "" || !strings.Contains(*email, "@") || os.Getenv("NEON_AUTH_URL") == "" || os.Getenv("DATABASE_URL") == "" || os.Getenv("NEON_AUTH_DATABASE_URL") == "" {
+		log.Fatal("need -user, -email, and NEON_AUTH_URL, NEON_AUTH_DATABASE_URL and DATABASE_URL in the environment or .env")
 	}
 	fmt.Print("Password (8 or more characters; it shows as you type): ")
 	password, _ := bufio.NewReader(os.Stdin).ReadString('\n')
@@ -54,7 +54,12 @@ func run(ctx context.Context, name, email, password string) error {
 	if err != nil {
 		return err
 	}
-	a := auth.New(pool, os.Getenv("NEON_AUTH_URL"))
+	neon, err := db.OpenWait(ctx, os.Getenv("NEON_AUTH_DATABASE_URL"))
+	if err != nil {
+		return err
+	}
+	defer neon.Close()
+	a := auth.New(pool, neon, os.Getenv("NEON_AUTH_URL"))
 	acc, signUpErr := a.SignUp(ctx, email, password, name)
 	if signUpErr != nil { // the account may exist already: the password proves it is theirs
 		if acc, err = a.CheckPassword(ctx, email, password); err != nil {
