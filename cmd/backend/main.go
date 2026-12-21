@@ -173,7 +173,10 @@ func main() {
 	// Every endpoint lives under /finance/api, e.g. /finance/api/transactions.
 	root := http.NewServeMux()
 	root.Handle("/finance/api/", http.StripPrefix("/finance/api", middleware.BySession(sessions.UserID, handlers)))
-	root.Handle("POST /internal/raw-messages", ing) // ledger-api forwards each SMS here; not under the signed-in API
+	// ledger-api forwards each SMS here. Under /finance/api too, so the nginx rule that already serves the app reaches it; the
+	// more specific pattern wins over the signed-in API's prefix.
+	root.Handle("POST /internal/raw-messages", ing)
+	root.Handle("POST /finance/api/internal/raw-messages", ing)
 	root.HandleFunc("POST /finance/api/auth/login", sessions.Login)
 	root.HandleFunc("POST /finance/api/auth/logout", sessions.Logout)
 	// The public wedding and reception sites post guests' replies here, so no sign-in. Reading them needs one (GET /card-rsvps).
