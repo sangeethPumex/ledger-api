@@ -1,5 +1,5 @@
 // Package cardimport reads a credit card statement PDF and records it: the bill itself (its total due anchors the card's outstanding)
-// and the transactions the SMS pipeline missed. Layouts read so far: Federal Bank One (parse.go) and HDFC Bank (hdfc.go).
+// and the transactions the SMS pipeline missed. Layouts read so far: Federal Bank One (parse.go), HDFC Bank (hdfc.go) and Axis Bank Neo (axis.go).
 package cardimport
 
 import (
@@ -96,8 +96,10 @@ func Parse(text string) (*Parsed, error) {
 		return parseOneCard(text)
 	case strings.Contains(text, "HDFC Bank Credit Cards"):
 		return parseHDFC(text)
+	case strings.Contains(text, "Selected Statement Month") && strings.Contains(text, "Transaction Summary"):
+		return parseAxis(text)
 	}
-	return nil, errors.New("this statement cannot be read: only Federal Bank One and HDFC Bank credit card statements are supported")
+	return nil, errors.New("this statement cannot be read: only Federal Bank One, HDFC Bank and Axis Bank Neo credit card statements are supported")
 }
 
 func parseOneCard(text string) (*Parsed, error) {
