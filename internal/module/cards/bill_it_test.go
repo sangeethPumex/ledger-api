@@ -22,6 +22,9 @@ func TestBillAnchorsOutstanding(t *testing.T) {
 	if err := s.SaveBill(ctx, b, 6000000, "3527"); err != nil { // the same statement twice replaces itself
 		t.Fatal(err)
 	}
+	if h, err := s.BillHistory(ctx); err != nil || len(h) != 1 || h[0].Date != "2026-12-20" || h[0].TotalDue != 375633 || h[0].Spends != 628937 {
+		t.Errorf("history: %+v %v", h, err)
+	}
 	view := func() View {
 		t.Helper()
 		vs, err := s.Views(ctx, now)

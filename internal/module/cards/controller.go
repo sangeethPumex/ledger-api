@@ -167,3 +167,14 @@ func (c *Controller) Activity(w http.ResponseWriter, r *http.Request) {
 	}
 	httpx.WriteJSON(w, 200, a)
 }
+
+// Bills is the history of uploaded statements, for the bill chart.
+func (c *Controller) Bills(w http.ResponseWriter, r *http.Request) {
+	bills, err := c.svc.BillHistory(r.Context())
+	if err != nil {
+		log.Printf("card bills: %v", err)
+		httpx.Err(w, 500, "could not list the bills")
+		return
+	}
+	httpx.WriteJSON(w, 200, bills)
+}

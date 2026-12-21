@@ -104,3 +104,18 @@ func (s *Service) afterBills(ctx context.Context, bills map[bson.ObjectID]Bill) 
 	_, err = pgx.ForEachRow(rows, []any{&id, &a.spent, &a.refunded, &a.paid}, func() error { out[id] = a; return nil })
 	return out, err
 }
+
+// BillPoint is one statement of one card, for the history chart. Dates are YYYY-MM-DD, money is paise.
+type BillPoint struct {
+	CardID   bson.ObjectID `db:"card_id" json:"card_id"`
+	Date     string        `db:"date" json:"date"`
+	TotalDue int64         `db:"total_due_paise" json:"total_due_paise"`
+	Spends   int64         `db:"spends_paise" json:"spends_paise"`
+	Charges  int64         `db:"charges_paise" json:"charges_paise"`
+}
+
+// BillHistory is every saved statement, oldest first.
+func (s *Service) BillHistory(ctx context.Context) ([]BillPoint, error) {
+	return db.All[BillPoint](ctx, s.db, `SELECT card_id, to_char(statement_date, 'YYYY-MM-DD') AS date, total_due_paise, spends_paise, charges_paise
+		FROM ledger.card_statements WHERE user_id = $1 ORDER BY statement_date, card_id`, s.db.UserID)
+}

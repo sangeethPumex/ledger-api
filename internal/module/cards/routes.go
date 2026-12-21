@@ -9,5 +9,6 @@ func RegisterRoutes(mux *http.ServeMux, c *Controller, auth func(http.Handler) h
 	mux.Handle("POST /cards/{id}/payments", auth(http.HandlerFunc(c.RecordPayment)))
 	mux.Handle("DELETE /cards/{id}/payments/{pid}", auth(http.HandlerFunc(c.DeletePayment)))
 	mux.Handle("GET /cards/{id}/activity", auth(http.HandlerFunc(c.Activity)))
+	mux.Handle("GET /cards/bills", auth(http.HandlerFunc(c.Bills)))
 	mux.Handle("GET /cards", auth(http.HandlerFunc(c.List)))
 }
