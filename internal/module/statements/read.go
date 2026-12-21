@@ -134,3 +134,8 @@ func pdfText(ctx context.Context, data []byte, mode, password string) (string, e
 	}
 	return out.String(), nil
 }
+
+// PDFText is a PDF's text as pdftotext reads it; mode is -raw or -layout. The password may be empty.
+func PDFText(ctx context.Context, data []byte, mode, password string) (string, error) {
+	return pdfText(ctx, data, mode, password)
+}

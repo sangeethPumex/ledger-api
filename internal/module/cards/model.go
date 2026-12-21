@@ -144,6 +144,7 @@ type View struct {
 	LinkedMonthlyPaise int64       `json:"linked_monthly_paise"` // instalments due each month on active linked loans
 	LinkedLeftPaise    int64       `json:"linked_left_paise"`
 	UsedPaise          int64       `json:"used_paise"`
+	UsedSource         string      `json:"used_source"` // where UsedPaise comes from: statement, manual or estimate
 	AvailablePaise     *int64      `json:"available_paise,omitempty"` // nil without a limit
 	Utilisation        *float64    `json:"utilisation,omitempty"`     // used / limit, may pass 1
 	DaysToBilling      *int        `json:"days_to_billing,omitempty"`
@@ -230,9 +231,9 @@ func Compute(c Card, spent int64, txns int, linked []emis.Emi, now time.Time) Vi
 		}
 		v.LinkedEmis = append(v.LinkedEmis, l)
 	}
-	v.UsedPaise = v.CycleSpentPaise + v.LinkedLeftPaise
+	v.UsedPaise, v.UsedSource = v.CycleSpentPaise+v.LinkedLeftPaise, "estimate"
 	if c.OutstandingPaise != nil {
-		v.UsedPaise = *c.OutstandingPaise
+		v.UsedPaise, v.UsedSource = *c.OutstandingPaise, "manual"
 	}
 	if c.LimitPaise > 0 {
 		a, u := max(c.LimitPaise-v.UsedPaise, 0), float64(v.UsedPaise)/float64(c.LimitPaise)

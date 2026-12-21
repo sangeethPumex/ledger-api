@@ -32,6 +32,19 @@ type Statement struct {
 	// One month of interest on what stays unpaid: after paying only the minimum, and after paying nothing.
 	InterestIfMinPaise     int64 `json:"interest_if_min_paise"`
 	InterestIfSkippedPaise int64 `json:"interest_if_skipped_paise"`
+	// Imported is set when the figures come from the lender's own statement instead of being estimated. Stale: a newer statement
+	// should exist by now, so upload it. Breakdown is how the lender reached the total.
+	Imported  bool       `json:"imported,omitempty"`
+	Stale     bool       `json:"stale,omitempty"`
+	Breakdown *Breakdown `json:"breakdown,omitempty"`
+}
+
+// Breakdown is the lender's own arithmetic: opening + spends + charges - credits = total due.
+type Breakdown struct {
+	OpeningPaise int64 `json:"opening_paise"`
+	SpendsPaise  int64 `json:"spends_paise"`
+	ChargesPaise int64 `json:"charges_paise"` // interest and fees
+	CreditsPaise int64 `json:"credits_paise"` // repayments, refunds, points, new EMI
 }
 
 // AddUnpaidStatement counts what is still owed on the last bill as used, so paying it down frees the limit. It has no effect when the user
@@ -40,7 +53,12 @@ func (v *View) AddUnpaidStatement() {
 	if v.Statement == nil || v.OutstandingPaise != nil {
 		return
 	}
-	v.UsedPaise += v.Statement.UnpaidPaise
+	v.SetUsed(v.UsedPaise+v.Statement.UnpaidPaise, v.UsedSource)
+}
+
+// SetUsed replaces the amount owed and works out availability and utilisation again.
+func (v *View) SetUsed(paise int64, source string) {
+	v.UsedPaise, v.UsedSource = paise, source
 	if v.LimitPaise > 0 {
 		a, u := max(v.LimitPaise-v.UsedPaise, 0), float64(v.UsedPaise)/float64(v.LimitPaise)
 		v.AvailablePaise, v.Utilisation = &a, &u
@@ -59,19 +77,26 @@ func dueDate(dueDay int, stmt time.Time) time.Time {
 }
 
 // BuildStatement is pure: billed is the net spend of the cycle that just closed, paid the bill payments since its statement date.
-// Nil when the card lacks a billing or due day.
+// Nil when the card lacks a billing or due day. This is the estimate used until a real statement is imported (see Bill).
 func BuildStatement(c Card, billed, paid int64, now time.Time) *Statement {
 	if c.BillingDay == 0 || c.DueDay == 0 {
 		return nil
 	}
 	to := CycleStart(c, now)
-	billed = max(billed, 0)
-	unpaid := max(billed-max(paid, 0), 0)
-	due := dueDate(c.DueDay, to)
+	return newStatement(CycleStart(c, to.AddDate(0, 0, -1)), to, dueDate(c.DueDay, to), billed, paid, -1, c.Apr, now)
+}
+
+// newStatement works out what is still owed and where the bill stands. A negative minDue means "estimate it from what is unpaid".
+func newStatement(from, to, due time.Time, billed, paid, minDue int64, apr float64, now time.Time) *Statement {
+	billed, paid = max(billed, 0), max(paid, 0)
+	unpaid := max(billed-paid, 0)
+	if minDue < 0 {
+		minDue = (unpaid*minDueShare + 99) / 100
+	}
 	s := &Statement{
-		From: CycleStart(c, to.AddDate(0, 0, -1)).Format("2006-01-02"), To: to.Format("2006-01-02"),
-		BilledPaise: billed, PaidPaise: max(paid, 0), UnpaidPaise: unpaid, MinDuePaise: (unpaid*minDueShare + 99) / 100,
-		DueDate: due.Format("2006-01-02"), DaysToDue: int(math.Round(due.Sub(ist.Midnight(now)).Hours() / 24)), Apr: c.Apr,
+		From: from.Format("2006-01-02"), To: to.Format("2006-01-02"),
+		BilledPaise: billed, PaidPaise: paid, UnpaidPaise: unpaid, MinDuePaise: min(minDue, unpaid),
+		DueDate: due.Format("2006-01-02"), DaysToDue: int(math.Round(due.Sub(ist.Midnight(now)).Hours() / 24)), Apr: apr,
 	}
 	if s.Apr == 0 {
 		s.Apr = DefaultApr

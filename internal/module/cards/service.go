@@ -312,6 +312,14 @@ func (s *Service) Views(ctx context.Context, now time.Time) ([]View, error) {
 	if err != nil {
 		return nil, err
 	}
+	bills, err := s.latestBills(ctx)
+	if err != nil {
+		return nil, err
+	}
+	after, err := s.afterBills(ctx, bills)
+	if err != nil {
+		return nil, err
+	}
 	for i, c := range cards {
 		t := tot[c.ID]
 		if c.OutstandingPaise != nil && c.OutstandingAt != nil {
@@ -319,8 +327,16 @@ func (s *Service) Views(ctx context.Context, now time.Time) ([]View, error) {
 			c.OutstandingPaise = &adj // the lender's figure plus what happened after it was entered
 		}
 		out[i] = Compute(c, t.spent, t.n, byCard[c.ID], now)
-		out[i].Statement = BuildStatement(c, t.billed, t.paid, now)
-		out[i].AddUnpaidStatement()
+		// A statement the user uploaded is the lender's own figure: owed = its total due plus everything since its date. It gives way only to an
+		// outstanding the user typed in later.
+		if b, ok := bills[c.ID]; ok && (c.OutstandingAt == nil || !c.OutstandingAt.After(b.Date)) {
+			a := after[c.ID]
+			out[i].Statement = b.Statement(a.paid, c.Apr, now)
+			out[i].SetUsed(max(b.TotalDue+a.spent-a.refunded-a.paid, 0), "statement")
+		} else {
+			out[i].Statement = BuildStatement(c, t.billed, t.paid, now)
+			out[i].AddUnpaidStatement()
+		}
 		if p := last[c.ID]; p.n > 0 {
 			out[i].Payments, out[i].LastPaymentAt, out[i].LastPaymentPaise = p.n, &p.at, p.paise
 		}

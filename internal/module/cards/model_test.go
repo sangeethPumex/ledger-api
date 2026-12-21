@@ -216,3 +216,38 @@ func TestPaymentInputValidate(t *testing.T) {
 		}
 	}
 }
+
+func TestBillStatement(t *testing.T) {
+	b := Bill{From: Day(2026, 11, 20), To: Day(2026, 12, 19), Date: Day(2026, 12, 20), Due: Day(2027, 1, 6), TotalDue: 375633, MinDue: 18782, Opening: 628054, Spends: 628937, Credits: 881358}
+	now := at(2026, 12, 28)
+	s := b.Statement(0, 0, now)
+	if !s.Imported || s.Status != "unpaid" || s.BilledPaise != 375633 || s.UnpaidPaise != 375633 || s.MinDuePaise != 18782 || s.DueDate != "2027-01-06" || s.DaysToDue != 9 {
+		t.Errorf("unpaid: %+v", s)
+	}
+	if s.Breakdown.OpeningPaise != 628054 || s.Stale {
+		t.Errorf("breakdown/stale: %+v", s)
+	}
+	if s := b.Statement(100000, 0, now); s.Status != "partial" || s.UnpaidPaise != 275633 {
+		t.Errorf("partial: %+v", s)
+	}
+	if s := b.Statement(10000, 0, now); s.MinDuePaise != 8782 {
+		t.Errorf("minimum shrinks with what was paid: %+v", s)
+	}
+	if s := b.Statement(375633, 0, now); s.Status != "paid" || s.MinDuePaise != 0 {
+		t.Errorf("paid: %+v", s)
+	}
+	if s := b.Statement(0, 0, at(2027, 1, 8)); s.Status != "overdue" || !s.Overdue {
+		t.Errorf("overdue: %+v", s)
+	}
+	if s := b.Statement(0, 0, at(2027, 1, 21)); !s.Stale {
+		t.Error("a month after its date the statement is stale: a newer one exists")
+	}
+}
+
+func TestSetUsed(t *testing.T) {
+	v := Compute(Card{LimitPaise: 100_000_00}, 10_000_00, 1, nil, at(2026, 10, 20))
+	v.SetUsed(25_000_00, "statement")
+	if v.UsedSource != "statement" || *v.AvailablePaise != 75_000_00 || *v.Utilisation != 0.25 {
+		t.Errorf("%+v", v)
+	}
+}
