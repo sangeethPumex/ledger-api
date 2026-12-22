@@ -133,3 +133,13 @@ func TestParseOneCardWithoutLimit(t *testing.T) {
 		t.Fatalf("%v %+v", err, p)
 	}
 }
+
+func TestParseHDFCNothingDue(t *testing.T) {
+	s := strings.NewReplacer("C5,084.00", "C0.00", "C2,810.00", "C0.00", "05 Jan, 2027", "Nil").Replace(hdfcSample)
+	if _, err := Parse(s); err != nil && !strings.Contains(err.Error(), "add up") {
+		t.Fatal(err)
+	}
+	if _, err := Parse(strings.Replace(hdfcSample, "05 Jan, 2027", "Nil", 1)); err == nil {
+		t.Fatal("Nil due date with an amount due must be rejected")
+	}
+}

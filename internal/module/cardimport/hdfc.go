@@ -17,7 +17,7 @@ const rs = `C\s?([\d,]+(?:\.\d\d)?)`
 var (
 	hdfcTotal   = regexp.MustCompile(`TOTAL AMOUNT DUE\s+` + rs)
 	hdfcMin     = regexp.MustCompile(`MINIMUM DUE\s+` + rs)
-	hdfcDue     = regexp.MustCompile(`DUE DATE\s+(\d{2} \w{3}, \d{4})`)
+	hdfcDue     = regexp.MustCompile(`DUE DATE\s+(\d{2} \w{3}, \d{4}|Nil)`) // "Nil" when nothing is due
 	hdfcPeriod  = regexp.MustCompile(`(\d{2} \w{3}, \d{4})\s+(\d{2} \w{3}, \d{4}) - (\d{2} \w{3}, \d{4})`) // statement date, then the billing period
 	hdfcCard    = regexp.MustCompile(`\b\d{6,8}X{4}(\d{4})\b`)
 	hdfcLimit   = regexp.MustCompile(`AVAILABLE CASH LIMIT\s+` + rs)
@@ -48,6 +48,10 @@ func parseHDFC(text string) (*Parsed, error) {
 		return nil, errors.New("the statement could not be read: a figure is missing")
 	}
 	var err error
+	nil0 := due[1] == "Nil" // nothing is due, so there is no due date: it is set to the statement date
+	if nil0 {
+		due[1] = m[1]
+	}
 	for _, d := range []struct {
 		to  *time.Time
 		src string
@@ -71,7 +75,10 @@ func parseHDFC(text string) (*Parsed, error) {
 	if got := p.Opening + p.Spends + p.Interest - p.Repayments; got-p.TotalDue > 99 || p.TotalDue-got > 99 {
 		return nil, fmt.Errorf("the statement's figures do not add up (%d, not %d, in paise): it was not read correctly", got, p.TotalDue)
 	}
-	if !p.Due.After(p.Date) {
+	if nil0 && p.TotalDue != 0 {
+		return nil, errors.New("the statement has no due date but an amount due: it was not read correctly")
+	}
+	if !nil0 && !p.Due.After(p.Date) {
 		return nil, errors.New("the due date is not after the statement date: the statement was not read correctly")
 	}
 	var e error
