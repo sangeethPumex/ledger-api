@@ -26,6 +26,8 @@ var (
 	axisRow  = regexp.MustCompile(`^(\d{2} \w{3} '\d{2})\s*(.*)$`)
 	axisTail = regexp.MustCompile(`^(.*?)\s*₹?\s*([\d,]+\.\d\d)\s+(Debit|Credit)$`)
 	axisRef  = regexp.MustCompile(`\s*#\S+`)
+	// Some statements print the year of a row's date on a line of its own: "22 Sep\n'26".
+	axisSplitDate = regexp.MustCompile(`(?m)^(\d{2} [A-Z][a-z]{2})[ \t]*\n[ \t]*('\d{2})[ \t]*$`)
 )
 
 // axisAmount reads "1,234.50" or "-0.00" (the printed total is negative when the card is in credit) into paise.
@@ -114,6 +116,7 @@ func axisRows(text string) ([]Row, error) {
 	if !ok {
 		return nil, errors.New("no transactions found")
 	}
+	after = axisSplitDate.ReplaceAllString(strings.ReplaceAll(after, "\f", "\n"), "$1 $2") // a page break glues "\f" to the next date
 	var rows []Row
 	var cur *Row
 	var desc string
@@ -147,7 +150,7 @@ func axisRows(text string) ([]Row, error) {
 		switch {
 		case t[3] == "Debit":
 			cur.Kind = "spend"
-		case strings.Contains(strings.ToUpper(t[1]), "PAYMENT"):
+		case strings.Contains(strings.ToUpper(t[1]), "PAYMENT") && !strings.HasPrefix(t[1], "UPI"): // "UPI PAYMENT RECEIVED" is a merchant's reversal
 			cur.Kind = "payment"
 		default:
 			cur.Kind = "refund"

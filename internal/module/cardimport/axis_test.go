@@ -58,3 +58,24 @@ func TestParseAxis(t *testing.T) {
 		t.Error("a row with no amount must fail")
 	}
 }
+
+// The same layout when pdftotext -raw puts the year of each date on its own line, and a page break and a wrapped credit fall in the table.
+func TestParseAxisSplitDates(t *testing.T) {
+	text := "A PERSON\nCITY 600001 Credit Card Number: 6530XXXXXXXX1234\nPayment Summary\nTotal Payment Due\n \u20b9 1,000.00\nMinimum Payment Due\n \u20b9 50.00\n" +
+		"Payment Due Date\n12 Oct '26\nSelected Statement Month\nSep 2026\nCredit Limit\n \u20b9 65,000.00\nOpening Balance\n \u20b9 500.00\nTransaction Summary\n" +
+		"Date Transaction Details\nAmount\n(INR)\nDebit/Credit\n" +
+		"22 Sep\n'26\nUPI/SOME SHOP/shop@bank/me@axis \u20b9 76.00 Debit\n" +
+		"13 Sep\n'26\nUPI PAYMENT\nRECEIVED/shop@bank/1234@UTIB0AXISCC.ifsc.npci-\n104044251396\n \u20b9 300.00 Credit\n" +
+		"Neo Rupay Credit card Monthly Statement\nPage 1 of 2\n\f" +
+		"23 Aug\n'26\nUPI/ROYAL\nBAKERY/pa@x/me@axis\n \u20b9 724.00 Debit\n**End of Transaction Summary**\nPage 2 of 2\n"
+	p, err := Parse(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Rows) != 3 || p.Rows[1].Kind != "refund" || p.Rows[2].Vendor != "ROYAL BAKERY/pa@x/me@axis" && p.Rows[2].Vendor != "ROYAL BAKERY" {
+		t.Errorf("rows: %+v", p.Rows)
+	}
+	if p.Date != cards.Day(2026, 9, 22) || p.From != cards.Day(2026, 8, 23) {
+		t.Errorf("dates: from %v to %v", p.From, p.To)
+	}
+}

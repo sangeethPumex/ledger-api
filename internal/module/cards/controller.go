@@ -62,6 +62,17 @@ func (c *Controller) Create(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// Analytics is GET /cards/analytics: month-end projection, spending deviation, payment history, cash against bills and the EMI split.
+func (c *Controller) Analytics(w http.ResponseWriter, r *http.Request) {
+	a, err := c.svc.Analytics(r.Context(), time.Now())
+	if err != nil {
+		log.Printf("card analytics: %v", err)
+		httpx.Err(w, 500, "could not work out card analytics")
+		return
+	}
+	httpx.WriteJSON(w, 200, a)
+}
+
 func (c *Controller) List(w http.ResponseWriter, r *http.Request) {
 	cards, err := c.svc.Views(r.Context(), time.Now())
 	if err != nil {

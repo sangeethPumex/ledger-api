@@ -126,3 +126,10 @@ func TestParseHDFC(t *testing.T) {
 		t.Errorf("bad rows must keep the bill: %v", err)
 	}
 }
+
+func TestParseOneCardWithoutLimit(t *testing.T) {
+	p, err := Parse(strings.Replace(sample, "Credit Limit\r\n60,000.00\r\n", "", 1))
+	if err != nil || p.Limit != 0 || p.TotalDue != 375633 {
+		t.Fatalf("%v %+v", err, p)
+	}
+}

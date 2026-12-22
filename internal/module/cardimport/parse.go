@@ -125,7 +125,7 @@ func parseOneCard(text string) (*Parsed, error) {
 	for _, f := range []struct {
 		to *int64
 		re *regexp.Regexp
-	}{{&p.Limit, limitRe}, {&p.TotalDue, totalRe}, {&p.MinDue, minRe}, {&p.Opening, openRe}, {&p.Spends, spendRe}, {&p.Interest, intRe},
+	}{{&p.TotalDue, totalRe}, {&p.MinDue, minRe}, {&p.Opening, openRe}, {&p.Spends, spendRe}, {&p.Interest, intRe},
 		{&p.Fees, feeRe}, {&p.Repayments, repayRe}, {&p.EMI, emiRe}, {&p.Points, pointsRe}} {
 		*f.to, e = rupees(f.re, text)
 		step(e)
@@ -133,6 +133,7 @@ func parseOneCard(text string) (*Parsed, error) {
 	if err != nil {
 		return nil, fmt.Errorf("the statement could not be read: %w", err)
 	}
+	p.Limit, _ = rupees(limitRe, text) // some statements (June 2026) do not print the limit; 0 leaves the card's own limit alone
 	if m := cardNo.FindStringSubmatch(text); m != nil {
 		p.Last4 = m[1]
 	}
