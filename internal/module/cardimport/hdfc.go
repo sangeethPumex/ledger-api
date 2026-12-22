@@ -17,7 +17,7 @@ const rs = `C\s?([\d,]+(?:\.\d\d)?)`
 var (
 	hdfcTotal   = regexp.MustCompile(`TOTAL AMOUNT DUE\s+` + rs)
 	hdfcMin     = regexp.MustCompile(`MINIMUM DUE\s+` + rs)
-	hdfcDue     = regexp.MustCompile(`DUE DATE\s+(\d{2} \w{3}, \d{4}|Nil)`) // "Nil" when nothing is due
+	hdfcDue     = regexp.MustCompile(`DUE DATE\s+(\d{2} \w{3}, \d{4}|Nil)`)                                // "Nil" when nothing is due
 	hdfcPeriod  = regexp.MustCompile(`(\d{2} \w{3}, \d{4})\s+(\d{2} \w{3}, \d{4}) - (\d{2} \w{3}, \d{4})`) // statement date, then the billing period
 	hdfcCard    = regexp.MustCompile(`\b\d{6,8}X{4}(\d{4})\b`)
 	hdfcLimit   = regexp.MustCompile(`AVAILABLE CASH LIMIT\s+` + rs)

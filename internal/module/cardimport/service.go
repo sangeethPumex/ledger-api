@@ -60,6 +60,7 @@ type Report struct {
 	Statement    Summary `json:"statement"`
 	Add          []Line  `json:"add"`
 	AlreadyThere int     `json:"already_there"`
+	NoBill       bool    `json:"no_bill,omitempty"`    // the upload was a list of transactions with no bill (Amazon Pay)
 	RowsError    string  `json:"rows_error,omitempty"` // the bill is kept, but its rows could not be trusted and were not added
 }
 
@@ -87,14 +88,19 @@ func (s *Service) Import(ctx context.Context, cardID bson.ObjectID, data []byte,
 	if err != nil {
 		return nil, ErrInput(err.Error())
 	}
+	if p.NoBill && card.Kind != cards.KindPayLater {
+		return nil, ErrInput("the Amazon Pay page goes on a pay-later card")
+	}
 	if card.Last4 != "" && p.Last4 != "" && card.Last4 != p.Last4 {
 		return nil, ErrInput(fmt.Sprintf("this statement is for the card ending %s, not %s", p.Last4, card.Last4))
 	}
 	last4 := cmp.Or(p.Last4, card.Last4)
 
-	rep := &Report{Add: []Line{}, RowsError: p.RowsError, Statement: Summary{
-		Last4: p.Last4, StatementDate: p.Date.Format("2006-01-02"), DueDate: p.Due.Format("2006-01-02"), TotalDue: p.TotalDue, MinDue: p.MinDue,
-		Limit: p.Limit, Opening: p.Opening, Spends: p.Spends, Charges: p.Interest + p.Fees, Credits: p.Repayments + p.EMI + p.Points}}
+	rep := &Report{Add: []Line{}, NoBill: p.NoBill, RowsError: p.RowsError}
+	if !p.NoBill {
+		rep.Statement = Summary{Last4: p.Last4, StatementDate: p.Date.Format("2006-01-02"), DueDate: p.Due.Format("2006-01-02"), TotalDue: p.TotalDue, MinDue: p.MinDue,
+			Limit: p.Limit, Opening: p.Opening, Spends: p.Spends, Charges: p.Interest + p.Fees, Credits: p.Repayments + p.EMI + p.Points}
+	}
 	var todo []pending
 	if len(p.Rows) > 0 {
 		if todo, err = s.newRows(ctx, card, last4, p, rep); err != nil {
@@ -104,10 +110,12 @@ func (s *Service) Import(ctx context.Context, cardID bson.ObjectID, data []byte,
 	if !apply {
 		return rep, nil
 	}
-	b := p.Bill()
-	b.CardID = card.ID
-	if err := s.cards.SaveBill(ctx, b, p.Limit, last4); err != nil {
-		return nil, err
+	if !p.NoBill {
+		b := p.Bill()
+		b.CardID = card.ID
+		if err := s.cards.SaveBill(ctx, b, p.Limit, last4); err != nil {
+			return nil, err
+		}
 	}
 	for _, t := range todo {
 		if err := transactions.Import(ctx, s.db, t.msg, &t.t); err != nil {

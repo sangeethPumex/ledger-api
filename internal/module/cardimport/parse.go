@@ -24,12 +24,13 @@ type Row struct {
 
 // Parsed is a statement as printed. Money is paise.
 type Parsed struct {
-	Bank                                                   string
+	Bank                                               string
 	Last4                                              string
-	From, To, Date, Due                                    time.Time
+	From, To, Date, Due                                time.Time
 	Limit, TotalDue, MinDue, Opening, Spends, Interest int64
 	Fees, Repayments, EMI, Points                      int64
 	Rows                                               []Row
+	NoBill                                             bool   // a list of transactions only (Amazon Pay): there is no bill to keep
 	RowsError                                          string // why Rows cannot be trusted; the bill itself is still good
 }
 
@@ -92,6 +93,8 @@ func day(re *regexp.Regexp, text string) (time.Time, error) {
 func Parse(text string) (*Parsed, error) {
 	text = strings.ReplaceAll(text, "\r", "")
 	switch {
+	case strings.Contains(text, "amazon.in/gp/payment/statement"):
+		return parseAmazon(text)
 	case strings.Contains(text, "Federal Bank One Credit Card Statement"):
 		return parseOneCard(text)
 	case strings.Contains(text, "HDFC Bank Credit Cards"):
@@ -99,7 +102,7 @@ func Parse(text string) (*Parsed, error) {
 	case strings.Contains(text, "Selected Statement Month") && strings.Contains(text, "Transaction Summary"):
 		return parseAxis(text)
 	}
-	return nil, errors.New("this statement cannot be read: only Federal Bank One, HDFC Bank and Axis Bank Neo credit card statements are supported")
+	return nil, errors.New("this statement cannot be read: only Federal Bank One, HDFC Bank and Axis Bank Neo credit card statements and the Amazon Pay transactions page are supported")
 }
 
 func parseOneCard(text string) (*Parsed, error) {
