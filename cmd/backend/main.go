@@ -25,6 +25,7 @@ import (
 	"ledger-backend/internal/module/accounts"
 	"ledger-backend/internal/module/alerts"
 	"ledger-backend/internal/module/brainjogger"
+	"ledger-backend/internal/module/budgetplan"
 	"ledger-backend/internal/module/budgets"
 	"ledger-backend/internal/module/cardrsvp"
 	"ledger-backend/internal/module/cardimport"
@@ -324,6 +325,7 @@ func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client,
 	dashboard.RegisterRoutes(mux, dashboard.NewController(dashSvc), auth)
 	brainjogger.RegisterRoutes(mux, brainjogger.NewController(jogSvc), auth)
 	budgets.RegisterRoutes(mux, budgets.NewController(budSvc), auth)
+	budgetplan.RegisterRoutes(mux, budgetplan.NewController(budgetplan.NewService(d)), auth)
 	insights.RegisterRoutes(mux, insights.NewController(insSvc), auth)
 	copilot.RegisterRoutes(mux, copilot.NewController(copSvc), auth)
 	views.RegisterRoutes(mux, views.NewController(viewSvc), auth)
