@@ -1,5 +1,5 @@
-// Command setlogin gives a person their password sign-in: it makes (or checks) the Neon Auth account for an email and links
-// it to their row of ledger.users. The password is read from standard input.
+// Command setlogin gives a person their password sign-in: it stores an email and a bcrypt hash of the password on their row of
+// ledger.users (running it again changes the password and signs them out everywhere). The password is read from standard input.
 //
 //	go run ./cmd/setlogin -user me -email me@example.com
 package main
@@ -28,8 +28,8 @@ func main() {
 	email := flag.String("email", "", "the email to sign in with")
 	flag.Parse()
 	_ = godotenv.Load(".env")
-	if *name == "" || !strings.Contains(*email, "@") || os.Getenv("NEON_AUTH_URL") == "" || os.Getenv("DATABASE_URL") == "" || os.Getenv("NEON_AUTH_DATABASE_URL") == "" {
-		log.Fatal("need -user, -email, and NEON_AUTH_URL, NEON_AUTH_DATABASE_URL and DATABASE_URL in the environment or .env")
+	if *name == "" || !strings.Contains(*email, "@") || os.Getenv("DATABASE_URL") == "" {
+		log.Fatal("need -user, -email, and DATABASE_URL in the environment or .env")
 	}
 	fmt.Print("Password (8 or more characters; it shows as you type): ")
 	password, _ := bufio.NewReader(os.Stdin).ReadString('\n')
@@ -54,28 +54,7 @@ func run(ctx context.Context, name, email, password string) error {
 	if err != nil {
 		return err
 	}
-	neon, err := db.OpenWait(ctx, os.Getenv("NEON_AUTH_DATABASE_URL"))
-	if err != nil {
-		return err
-	}
-	defer neon.Close()
-	a := auth.New(pool, neon, os.Getenv("NEON_AUTH_URL"))
-	acc, signUpErr := a.SignUp(ctx, email, password, name)
-	if signUpErr != nil { // the account may exist already: the password proves it is theirs
-		if acc, err = a.CheckPassword(ctx, email, password); err != nil {
-			return fmt.Errorf("could not create the account (%v) or sign in to it (%w)", signUpErr, err)
-		}
-	}
-	if _, err := pool.Exec(ctx, `UPDATE ledger.users SET auth_user_id = $2 WHERE id = $1`, d.UserID, acc.User.ID); db.IsDuplicate(err) {
-		return errors.New("that email already belongs to another person")
-	} else if err != nil {
-		return err
-	}
-	// The same check the server makes on every request, so a mismatch shows here and not at the login page.
-	if id, ok, err := a.UserID(ctx, acc.Token); err != nil || !ok || id != d.UserID {
-		return fmt.Errorf("linked, but the new session does not resolve to %s (%v)", name, err)
-	}
-	if err := a.End(ctx, acc.Token); err != nil {
+	if err := auth.New(pool).SetPassword(ctx, d.UserID, email, password); err != nil {
 		return err
 	}
 	fmt.Printf("%s can now sign in as %q or %q\n", name, name, email)

@@ -77,7 +77,7 @@ People are rows of `ledger.users`. The server creates the table on its first sta
 go run ./cmd/setlogin -user me -email me@example.com
 ```
 
-Passwords and sessions are kept by Neon Auth (Better Auth) in schema `neon_auth`; enable it on the Neon branch. Sign-up is open there, but an account sees nothing until it is linked to a row here; turn sign-up off once everyone has an account. A session lasts 7 days.
+Passwords are kept as bcrypt hashes on the person's row (`email`, `password_hash`) and sessions in `ledger.sessions` (only a sha256 of each token is stored), all in `DATABASE_URL`. There is no sign-up: a row without a password cannot sign in. Running `setlogin` again changes the password and signs that person out everywhere. A session lasts 7 days. To run it against a database on a server, open a tunnel first (`ssh -L 5433:127.0.0.1:5432 <host>`) and point `DATABASE_URL` at `localhost:5433`.
 
 ```sql
 INSERT INTO ledger.users (name, holder, ingest_key_hash)
@@ -87,7 +87,8 @@ VALUES ('me', 'NAME ON BANK ACCOUNT', sha256(convert_to('<phone ingest key>', 'U
 | Column | Meaning |
 |---|---|
 | `name` | The username to sign in with |
-| `auth_user_id` | Their Neon Auth account, set by `cmd/setlogin`. NULL means they cannot sign in |
+| `email`, `password_hash` | Their sign-in, set by `cmd/setlogin`. A NULL `password_hash` means they cannot sign in |
+| `auth_user_id` | Unused since Neon Auth was dropped; safe to drop |
 | `ingest_key_hash` | sha256 of the key the phone sends to `ledger-api` |
 | `planner_id` | The id the planner stores for them (paid by, assignee) |
 | `holder` | Name on their bank accounts, so moves between own accounts read as transfers |
@@ -98,8 +99,6 @@ VALUES ('me', 'NAME ON BANK ACCOUNT', sha256(convert_to('<phone ingest key>', 'U
 | Variable | Required | Meaning |
 |---|---|---|
 | `DATABASE_URL` | yes | Postgres connection string for the app's data. The server waits for the database at start instead of exiting |
-| `NEON_AUTH_URL` | yes | The Neon Auth base URL of the same branch |
-| `NEON_AUTH_DATABASE_URL` | yes | Connection string of the Neon database that holds the `neon_auth` schema (sessions, accounts). Separate from `DATABASE_URL` once the app's data lives elsewhere |
 | `INGEST_TOKEN` | for SMS ingest | Shared secret ledger-api sends in `X-Ingest-Token` to `POST /internal/raw-messages`. Unset: that endpoint answers 503 |
 | `SLEEP_WHEN_IDLE` | no | `1` only on a database billed by awake time (Neon): background jobs then run only while the app is in use |
 | `PORT` | yes | HTTP port (the Dockerfile exposes 8081) |
@@ -122,9 +121,7 @@ GEMINI_API_KEY=...
 GEMINI_MODEL=gemini-2.5-flash
 
 DATABASE_URL=postgres://<user>:<password>@<host>/<database>?sslmode=require
-NEON_AUTH_DATABASE_URL=postgres://<user>:<password>@<neon host>/<database>?sslmode=require
 INGEST_TOKEN=<long random string>
-NEON_AUTH_URL=https://<endpoint>.neonauth.<region>.aws.neon.tech/<database>/auth
 ```
 
 > Never commit real keys or passwords. If a secret has been shared or committed, rotate it.
@@ -213,7 +210,7 @@ The image is a small static binary on Alpine and runs as a non-root user. Settin
 
 ## Deploying
 
-- Set `DATABASE_URL`, `NEON_AUTH_DATABASE_URL` and `INGEST_TOKEN`. The server applies pending migrations at startup; an unreachable database is waited for (retry, 1 s growing to 30 s), not a crash.
+- Set `DATABASE_URL` and `INGEST_TOKEN`. The server applies pending migrations at startup; an unreachable database is waited for (retry, 1 s growing to 30 s), not a crash.
 - On the EC2 host, [deploy/run.sh](deploy/run.sh) runs the container on network `appnet` (where Postgres `pg` lives) with the port bound to `127.0.0.1:8081`, reading its settings from `/etc/finance/backend.env` (template: [deploy/backend.env.example](deploy/backend.env.example)).
 - ledger-api calls `POST /finance/api/internal/raw-messages` (also served at `/internal/raw-messages`) over HTTPS, so the nginx rule for `/finance/api` already covers it.
 - `go run ./cmd/backfillraw` copies pending SMS left in the old database (`OLD_NEON_URL`) into `DATABASE_URL`; add `-apply` to write.

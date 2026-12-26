@@ -134,16 +134,14 @@ func main() {
 	// A database that is down is waited for (no deadline), not a reason to exit and restart in a loop.
 	pool, err := db.OpenWait(context.Background(), mustEnv("DATABASE_URL"), cwlog.Postgres())
 	check(err)
-	neon, err := db.OpenWait(context.Background(), mustEnv("NEON_AUTH_DATABASE_URL")) // only neon_auth.* lives there
-	check(err)
 	cancel()
 	ctx, cancel = context.WithTimeout(context.Background(), 60*time.Second) // the wait above must not eat the setup budget
 	defer cancel()
 	check(db.Migrate(ctx, pool))
 
 	// Every user gets their own services, caches and background jobs over the shared database; the session picks which set answers.
-	// People are rows of ledger.users, signing in through Neon Auth (see cmd/setlogin). A change to that table needs a restart.
-	sessions := auth.New(pool, neon, mustEnv("NEON_AUTH_URL"))
+	// People are rows of ledger.users, signing in with a password (see cmd/setlogin). A change to that table needs a restart.
+	sessions := auth.New(pool)
 	ing := &raw_transactions.Ingest{Token: os.Getenv("INGEST_TOKEN"), Pool: pool}
 	rows, err := pool.Query(ctx, `SELECT id, name, holder, parse_hint, planner_id FROM ledger.users ORDER BY id`)
 	check(err)

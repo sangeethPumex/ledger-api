@@ -1,139 +1,128 @@
-// Package auth signs people in with Neon Auth (Better Auth). Passwords and sessions live in schema neon_auth of the Neon
-// database (NEON_AUTH_DATABASE_URL), apart from the app's own; ledger.users.auth_user_id says whose rows an account may see. Sign-up is open on Neon Auth, so an unlinked
-// account gets nothing.
+// Package auth signs people in with a password kept (as a bcrypt hash) on their row of ledger.users, and keeps sessions in
+// ledger.sessions. A session is a random token; only its sha256 is stored. There is no sign-up: cmd/setlogin gives a person a
+// password, and a row without one cannot sign in.
 package auth
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
-	"fmt"
 	"log"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/crypto/bcrypt"
 
+	"ledger-backend/internal/db"
 	"ledger-backend/internal/httpx"
 )
 
-// ErrDenied is a wrong password, an unknown name or an account that is not linked to anyone.
+// ErrDenied is a wrong password, an unknown name or a person who has no password yet.
 var ErrDenied = errors.New("wrong username, email or password")
 
+const (
+	sessionLife = 7 * 24 * time.Hour
+	minPassword = 8
+	maxPassword = 72 // bcrypt reads no further than this many bytes
+)
+
 type Service struct {
-	pool    *pgxpool.Pool // the app's own database (ledger.users)
-	neon    *pgxpool.Pool // the Neon Auth database (neon_auth.*): a different server, so nothing here can join across the two
-	url     string
-	client  *http.Client
+	pool    *pgxpool.Pool
 	limiter limiter
 }
 
-// New takes the app pool, the Neon Auth database pool and Neon Auth's base URL.
-func New(pool, neon *pgxpool.Pool, neonURL string) *Service {
-	return &Service{pool: pool, neon: neon, url: strings.TrimRight(neonURL, "/"), client: &http.Client{Timeout: 20 * time.Second}}
+func New(pool *pgxpool.Pool) *Service { return &Service{pool: pool} }
+
+// dummyHash is checked when the name is unknown or has no password, so those answers take as long as a wrong password does.
+var dummyHash = sync.OnceValue(func() []byte {
+	h, _ := bcrypt.GenerateFromPassword([]byte("no such person"), bcrypt.DefaultCost)
+	return h
+})
+
+func tokenHash(token string) []byte {
+	h := sha256.Sum256([]byte(token))
+	return h[:]
 }
 
-// Account is a Neon Auth reply to a sign-in or sign-up.
-type Account struct {
-	Token string `json:"token"` // the session token, a row of neon_auth.session
-	User  struct {
-		ID string `json:"id"`
-	} `json:"user"`
-}
-
-func (s *Service) call(ctx context.Context, path string, body map[string]string) (Account, error) {
-	var out Account
-	u, err := url.Parse(s.url)
+// SetPassword gives the person a sign-in email and password, and signs them out everywhere.
+func (s *Service) SetPassword(ctx context.Context, userID int64, email, password string) error {
+	email = strings.ToLower(strings.TrimSpace(email))
+	switch {
+	case !strings.Contains(email, "@"):
+		return errors.New("that is not an email")
+	case len(password) < minPassword || len(password) > maxPassword:
+		return errors.New("the password must be 8 to 72 bytes long")
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
-		return out, errors.New("NEON_AUTH_URL is not a URL")
+		return err
 	}
-	raw, err := json.Marshal(body)
-	if err != nil {
-		return out, err
+	tag, err := s.pool.Exec(ctx, `UPDATE ledger.users SET email = $2, password_hash = $3 WHERE id = $1`, userID, email, string(hash))
+	if db.IsDuplicate(err) {
+		return errors.New("that email already belongs to another person")
+	} else if err != nil {
+		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.url+path, bytes.NewReader(raw))
-	if err != nil {
-		return out, err
+	if tag.RowsAffected() == 0 {
+		return errors.New("no such person")
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Origin", u.Scheme+"://"+u.Host) // Better Auth refuses a POST without a trusted origin; its own is one
-	res, err := s.client.Do(req)
-	if err != nil {
-		return out, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		var e struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		}
-		_ = json.NewDecoder(res.Body).Decode(&e)
-		if res.StatusCode == http.StatusUnauthorized {
-			return out, ErrDenied
-		}
-		return out, fmt.Errorf("neon auth %s: %d %s %s", path, res.StatusCode, e.Code, e.Message)
-	}
-	if err := json.NewDecoder(res.Body).Decode(&out); err != nil || out.Token == "" || out.User.ID == "" {
-		return out, fmt.Errorf("neon auth %s: unexpected reply", path)
-	}
-	return out, nil
-}
-
-// SignUp makes a new account.
-func (s *Service) SignUp(ctx context.Context, email, password, name string) (Account, error) {
-	return s.call(ctx, "/sign-up/email", map[string]string{"email": email, "password": password, "name": name})
-}
-
-// CheckPassword signs in with an email, without asking whether the account is linked.
-func (s *Service) CheckPassword(ctx context.Context, email, password string) (Account, error) {
-	return s.call(ctx, "/sign-in/email", map[string]string{"email": email, "password": password})
+	_, err = s.pool.Exec(ctx, `DELETE FROM ledger.sessions WHERE user_id = $1`, userID)
+	return err
 }
 
 // SignIn takes a username (ledger.users.name) or an email and returns a session token and the person's name.
 func (s *Service) SignIn(ctx context.Context, login, password string) (token, name string, err error) {
-	email := login
-	if !strings.Contains(login, "@") {
-		var authID *string
-		err = s.pool.QueryRow(ctx, `SELECT auth_user_id FROM ledger.users WHERE name = lower($1)`, login).Scan(&authID)
-		if err == nil && authID != nil {
-			err = s.neon.QueryRow(ctx, `SELECT email FROM neon_auth."user" WHERE id::text = $1`, *authID).Scan(&email)
-		}
-		if errors.Is(err, pgx.ErrNoRows) || (err == nil && authID == nil) {
-			return "", "", ErrDenied
-		} else if err != nil {
-			return "", "", err
-		}
+	column := "name"
+	if strings.Contains(login, "@") {
+		column = "email"
 	}
-	acc, err := s.CheckPassword(ctx, email, password)
-	if err != nil {
+	var id int64
+	var hash *string
+	err = s.pool.QueryRow(ctx, `SELECT id, name, password_hash FROM ledger.users WHERE `+column+` = $1`, login).Scan(&id, &name, &hash)
+	known := err == nil && hash != nil
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return "", "", err
 	}
-	err = s.pool.QueryRow(ctx, `SELECT name FROM ledger.users WHERE auth_user_id = $1`, acc.User.ID).Scan(&name)
-	if errors.Is(err, pgx.ErrNoRows) {
-		_ = s.End(ctx, acc.Token)
+	stored := dummyHash()
+	if known {
+		stored = []byte(*hash)
+	}
+	if bcrypt.CompareHashAndPassword(stored, []byte(password)) != nil || !known {
 		return "", "", ErrDenied
 	}
-	return acc.Token, name, err
+	token, err = s.start(ctx, id)
+	return token, name, err
+}
+
+// start opens a session for the person.
+func (s *Service) start(ctx context.Context, userID int64) (string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	token := base64.RawURLEncoding.EncodeToString(raw)
+	if _, err := s.pool.Exec(ctx, `INSERT INTO ledger.sessions (token_hash, user_id, expires_at) VALUES ($1, $2, now() + make_interval(secs => $3))`,
+		tokenHash(token), userID, sessionLife.Seconds()); err != nil {
+		return "", err
+	}
+	// Expired sessions are only dead weight; clearing them on the way in keeps the table small without a background job.
+	if _, err := s.pool.Exec(ctx, `DELETE FROM ledger.sessions WHERE expires_at < now()`); err != nil {
+		log.Printf("clear old sessions: %v", err)
+	}
+	return token, nil
 }
 
 // UserID says whose session token this is.
 func (s *Service) UserID(ctx context.Context, token string) (int64, bool, error) {
-	var authID string
-	err := s.neon.QueryRow(ctx, `SELECT a.id::text FROM neon_auth.session s
-		JOIN neon_auth."user" a ON a.id = s."userId"
-		WHERE s.token = $1 AND s."expiresAt" > now() AND a.banned IS NOT TRUE`, token).Scan(&authID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, false, nil
-	} else if err != nil {
-		return 0, false, err
-	}
 	var id int64
-	err = s.pool.QueryRow(ctx, `SELECT id FROM ledger.users WHERE auth_user_id = $1`, authID).Scan(&id)
+	err := s.pool.QueryRow(ctx, `SELECT user_id FROM ledger.sessions WHERE token_hash = $1 AND expires_at > now()`, tokenHash(token)).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, false, nil
 	}
@@ -142,7 +131,7 @@ func (s *Service) UserID(ctx context.Context, token string) (int64, bool, error)
 
 // End removes a session.
 func (s *Service) End(ctx context.Context, token string) error {
-	_, err := s.neon.Exec(ctx, `DELETE FROM neon_auth.session WHERE token = $1`, token)
+	_, err := s.pool.Exec(ctx, `DELETE FROM ledger.sessions WHERE token_hash = $1`, tokenHash(token))
 	return err
 }
 
@@ -189,7 +178,7 @@ func (s *Service) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Login = strings.ToLower(strings.TrimSpace(req.Login))
-	if req.Login == "" || len(req.Login) > 200 || req.Password == "" {
+	if req.Login == "" || utf8.RuneCountInString(req.Login) > 200 || req.Password == "" {
 		httpx.Err(w, 400, "username or email, and password are required")
 		return
 	}
