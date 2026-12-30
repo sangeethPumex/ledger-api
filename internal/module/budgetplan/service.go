@@ -24,7 +24,7 @@ type Service struct {
 
 func NewService(d *db.DB, src Sources) *Service { return &Service{d, src} }
 
-const planCols = `id, household_id, to_char(month, 'YYYY-MM') AS month, income_a_paise, income_b_paise, buffer_paise, note, created_at, updated_at`
+const planCols = `id, household_id, to_char(month, 'YYYY-MM') AS month, income_a_paise, income_b_paise, buffer_paise, note, status, created_at, updated_at`
 
 const lineCols = `id, position, name, bucket, category_id, owner, split_mode, split_a_bp, amount_type, amount_paise, low_paise, high_paise, start_paise,
 	to_char(settles_month, 'YYYY-MM') AS settles_month, to_char(ends_month, 'YYYY-MM') AS ends_month, on_card, note`
@@ -156,14 +156,18 @@ func (s *Service) Plan(ctx context.Context, month string) (PlanDetail, error) {
 
 // UpdatePlan changes the fields the patch names, then returns the plan.
 func (s *Service) UpdatePlan(ctx context.Context, month string, in PlanPatch) (PlanDetail, error) {
-	err := s.db.One(ctx, `UPDATE ledger.budget_plans SET
+	tag, err := s.db.Exec(ctx, `UPDATE ledger.budget_plans SET
 			income_a_paise = coalesce($3, income_a_paise), income_b_paise = coalesce($4, income_b_paise),
 			buffer_paise = coalesce($5, buffer_paise), note = coalesce($6, note), updated_at = now()
-		WHERE user_id = $1 AND month = to_date($2 || '-01', 'YYYY-MM-DD')`, s.db.UserID, month, in.IncomeAPaise, in.IncomeBPaise, in.BufferPaise, in.Note)
+		WHERE user_id = $1 AND month = to_date($2 || '-01', 'YYYY-MM-DD') AND status = 'draft'`, s.db.UserID, month, in.IncomeAPaise, in.IncomeBPaise, in.BufferPaise, in.Note)
 	if err != nil {
 		return PlanDetail{}, err
 	}
-	return s.Plan(ctx, month)
+	d, err := s.Plan(ctx, month) // ErrNotFound when there is no such plan
+	if err == nil && tag.RowsAffected() == 0 {
+		return PlanDetail{}, ErrLocked
+	}
+	return d, err
 }
 
 // DeletePlan removes a month's plan and its lines.
@@ -177,9 +181,13 @@ func (s *Service) AddLine(ctx context.Context, month string, in LineInput) (Line
 	err := s.db.Tx(ctx, func(tx pgx.Tx) error {
 		var plan bson.ObjectID
 		var n int
-		if err := tx.QueryRow(ctx, `SELECT p.id, (SELECT count(*) FROM ledger.budget_lines l WHERE l.user_id = p.user_id AND l.plan_id = p.id)::int
-			FROM ledger.budget_plans p WHERE p.user_id = $1 AND p.month = to_date($2 || '-01', 'YYYY-MM-DD') FOR UPDATE`, s.db.UserID, month).Scan(&plan, &n); err != nil {
+		var status string
+		if err := tx.QueryRow(ctx, `SELECT p.id, (SELECT count(*) FROM ledger.budget_lines l WHERE l.user_id = p.user_id AND l.plan_id = p.id)::int, p.status
+			FROM ledger.budget_plans p WHERE p.user_id = $1 AND p.month = to_date($2 || '-01', 'YYYY-MM-DD') FOR UPDATE`, s.db.UserID, month).Scan(&plan, &n, &status); err != nil {
 			return err
+		}
+		if status != StatusDraft {
+			return ErrLocked
 		}
 		if n >= maxLines {
 			return ErrTooMany
@@ -212,11 +220,17 @@ func (s *Service) insertLine(ctx context.Context, tx pgx.Tx, id, plan bson.Objec
 
 // UpdateLine replaces a line's editable fields. ErrNotFound, ErrBadRef.
 func (s *Service) UpdateLine(ctx context.Context, id bson.ObjectID, in LineInput) (Line, error) {
-	err := s.db.One(ctx, `UPDATE ledger.budget_lines SET position = coalesce($3, position), name = $4, bucket = $5, category_id = $6, owner = $7,
+	err := s.db.Tx(ctx, func(tx pgx.Tx) error {
+		if err := s.lockLineDraft(ctx, tx, id); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE ledger.budget_lines SET position = coalesce($3, position), name = $4, bucket = $5, category_id = $6, owner = $7,
 			split_mode = $8, split_a_bp = $9, amount_type = $10, amount_paise = $11, low_paise = $12, high_paise = $13, start_paise = $14,
 			settles_month = to_date($15 || '-01', 'YYYY-MM-DD'), ends_month = to_date($16 || '-01', 'YYYY-MM-DD'), on_card = $17, note = $18
 		WHERE user_id = $1 AND id = $2`, s.db.UserID, id, in.Position, in.Name, in.Bucket, in.CategoryID, in.Owner, in.SplitMode, *in.SplitABP,
-		in.AmountType, in.AmountPaise, in.LowPaise, in.HighPaise, in.StartPaise, in.SettlesMonth, in.EndsMonth, in.OnCard, in.Note)
+			in.AmountType, in.AmountPaise, in.LowPaise, in.HighPaise, in.StartPaise, in.SettlesMonth, in.EndsMonth, in.OnCard, in.Note)
+		return err
+	})
 	if db.IsMissingRef(err) {
 		return Line{}, ErrBadRef
 	}
@@ -226,9 +240,15 @@ func (s *Service) UpdateLine(ctx context.Context, id bson.ObjectID, in LineInput
 	return s.line(ctx, id)
 }
 
-// DeleteLine removes one line.
+// DeleteLine removes one line. ErrNotFound, ErrLocked.
 func (s *Service) DeleteLine(ctx context.Context, id bson.ObjectID) error {
-	return s.db.One(ctx, `DELETE FROM ledger.budget_lines WHERE user_id = $1 AND id = $2`, s.db.UserID, id)
+	return s.db.Tx(ctx, func(tx pgx.Tx) error {
+		if err := s.lockLineDraft(ctx, tx, id); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM ledger.budget_lines WHERE user_id = $1 AND id = $2`, s.db.UserID, id)
+		return err
+	})
 }
 
 // line reads one line back with its month's figures worked out.

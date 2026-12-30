@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"ledger-backend/internal/db"
@@ -260,7 +259,7 @@ type Filled struct {
 }
 
 // Autofill adds the lines the records suggest and the plan does not have yet, so running it again adds only what is new and
-// never changes a line. ErrNotFound when the month has no plan.
+// never changes a line. ErrNotFound when the month has no plan, ErrLocked when it is not a draft.
 func (s *Service) Autofill(ctx context.Context, month string, now time.Time) (Filled, error) {
 	d, err := s.Plan(ctx, month)
 	if err != nil {
@@ -278,36 +277,5 @@ func (s *Service) Autofill(ctx context.Context, month string, now time.Time) (Fi
 		}
 	}
 	want := suggest(month, current, me, r)
-
-	added := 0
-	err = s.db.Tx(ctx, func(tx pgx.Tx) error {
-		added = 0
-		// Lock the plan and read its lines again, so two clicks at once cannot add everything twice.
-		if _, err := tx.Exec(ctx, `SELECT 1 FROM ledger.budget_plans WHERE user_id = $1 AND id = $2 FOR UPDATE`, s.db.UserID, d.Plan.ID); err != nil {
-			return err
-		}
-		rows, err := tx.Query(ctx, `SELECT `+lineCols+` FROM ledger.budget_lines WHERE user_id = $1 AND plan_id = $2`, s.db.UserID, d.Plan.ID)
-		if err != nil {
-			return err
-		}
-		have, err := pgx.CollectRows(rows, pgx.RowToStructByNameLax[Line])
-		if err != nil {
-			return err
-		}
-		for _, in := range missing(have, want) {
-			if len(have)+added >= maxLines {
-				break
-			}
-			if err := s.insertLine(ctx, tx, bson.NewObjectID(), d.Plan.ID, len(have)+added, in); err != nil {
-				return err
-			}
-			added++
-		}
-		return nil
-	})
-	if err != nil {
-		return Filled{}, err
-	}
-	d, err = s.Plan(ctx, month)
-	return Filled{added, d}, err
+	return s.addMissing(ctx, month, want)
 }

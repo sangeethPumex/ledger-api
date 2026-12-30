@@ -21,7 +21,8 @@ func fail(w http.ResponseWriter, what string, err error) bool {
 		return false
 	case errors.Is(err, db.ErrNotFound):
 		httpx.Err(w, 404, "not found")
-	case errors.Is(err, ErrNoHousehold), errors.Is(err, ErrExists), errors.Is(err, ErrTooMany):
+	case errors.Is(err, ErrNoHousehold), errors.Is(err, ErrExists), errors.Is(err, ErrTooMany),
+		errors.Is(err, ErrLocked), errors.Is(err, ErrTooEarly), errors.Is(err, ErrTransition):
 		httpx.Err(w, 409, err.Error())
 	case errors.Is(err, ErrBadRef):
 		httpx.Err(w, 400, err.Error())
@@ -132,6 +133,70 @@ func (c *Controller) patchPlan(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (c *Controller) setStatus(w http.ResponseWriter, r *http.Request) {
+	m, ok := month(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Status string `json:"status"`
+	}
+	if !httpx.Decode(w, r, &req) {
+		return
+	}
+	if req.Status != StatusDraft && req.Status != StatusFinalised && req.Status != StatusClosed {
+		httpx.Err(w, 400, "status must be draft, finalised or closed")
+		return
+	}
+	d, err := c.svc.SetStatus(r.Context(), m, req.Status, time.Now())
+	if !fail(w, "change the plan's status", err) {
+		httpx.WriteJSON(w, 200, d)
+	}
+}
+
+func (c *Controller) listRevisions(w http.ResponseWriter, r *http.Request) {
+	m, ok := month(w, r)
+	if !ok {
+		return
+	}
+	out, err := c.svc.Revisions(r.Context(), m)
+	if !fail(w, "load the history", err) {
+		httpx.WriteJSON(w, 200, out)
+	}
+}
+
+func (c *Controller) copyPlan(w http.ResponseWriter, r *http.Request) {
+	m, ok := month(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		From string `json:"from"`
+	}
+	if !httpx.Decode(w, r, &req) {
+		return
+	}
+	if !ParseMonth(req.From) || req.From == m {
+		httpx.Err(w, 400, "from must be another month, like 2026-12")
+		return
+	}
+	d, err := c.svc.CopyFrom(r.Context(), m, req.From)
+	if !fail(w, "copy the plan", err) {
+		httpx.WriteJSON(w, 200, d)
+	}
+}
+
+func (c *Controller) actuals(w http.ResponseWriter, r *http.Request) {
+	m, ok := month(w, r)
+	if !ok {
+		return
+	}
+	out, err := c.svc.Actuals(r.Context(), m)
+	if !fail(w, "load what was spent", err) {
+		httpx.WriteJSON(w, 200, out)
+	}
+}
+
 func (c *Controller) deletePlan(w http.ResponseWriter, r *http.Request) {
 	m, ok := month(w, r)
 	if !ok {
@@ -213,6 +278,10 @@ func RegisterRoutes(mux *http.ServeMux, c *Controller, auth func(http.Handler) h
 	mux.Handle("DELETE /budget/plans/{month}", auth(http.HandlerFunc(c.deletePlan)))
 	mux.Handle("POST /budget/plans/{month}/lines", auth(http.HandlerFunc(c.addLine)))
 	mux.Handle("POST /budget/plans/{month}/autofill", auth(http.HandlerFunc(c.autofill)))
+	mux.Handle("PUT /budget/plans/{month}/status", auth(http.HandlerFunc(c.setStatus)))
+	mux.Handle("GET /budget/plans/{month}/revisions", auth(http.HandlerFunc(c.listRevisions)))
+	mux.Handle("POST /budget/plans/{month}/copy", auth(http.HandlerFunc(c.copyPlan)))
+	mux.Handle("GET /budget/plans/{month}/actuals", auth(http.HandlerFunc(c.actuals)))
 	mux.Handle("PUT /budget/lines/{id}", auth(http.HandlerFunc(c.putLine)))
 	mux.Handle("DELETE /budget/lines/{id}", auth(http.HandlerFunc(c.deleteLine)))
 }

@@ -77,6 +77,7 @@ type Plan struct {
 	IncomeBPaise int64         `json:"income_b_paise" db:"income_b_paise"`
 	BufferPaise  int64         `json:"buffer_paise" db:"buffer_paise"`
 	Note         string        `json:"note" db:"note"`
+	Status       string        `json:"status" db:"status"` // draft, finalised or closed
 	CreatedAt    time.Time     `json:"created_at" db:"created_at"`
 	UpdatedAt    time.Time     `json:"updated_at" db:"updated_at"`
 }
