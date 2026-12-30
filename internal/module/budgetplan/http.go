@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"time"
 
 	"ledger-backend/internal/db"
 	"ledger-backend/internal/httpx"
@@ -59,6 +60,21 @@ func (c *Controller) putHousehold(w http.ResponseWriter, r *http.Request) {
 	h, err := c.svc.SaveHousehold(r.Context(), in)
 	if !fail(w, "save the household", err) {
 		httpx.WriteJSON(w, 200, h)
+	}
+}
+
+func (c *Controller) listPeople(w http.ResponseWriter, r *http.Request) {
+	out, err := c.svc.People(r.Context())
+	if !fail(w, "list people", err) {
+		httpx.WriteJSON(w, 200, out)
+	}
+}
+
+// listCategories is the planner owner's categories, which its lines point to.
+func (c *Controller) listCategories(w http.ResponseWriter, r *http.Request) {
+	out, err := c.svc.src.Cats.List(r.Context())
+	if !fail(w, "list categories", err) {
+		httpx.WriteJSON(w, 200, out)
 	}
 }
 
@@ -145,6 +161,17 @@ func (c *Controller) addLine(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (c *Controller) autofill(w http.ResponseWriter, r *http.Request) {
+	m, ok := month(w, r)
+	if !ok {
+		return
+	}
+	d, err := c.svc.Autofill(r.Context(), m, time.Now())
+	if !fail(w, "fill the plan", err) {
+		httpx.WriteJSON(w, 200, d)
+	}
+}
+
 func (c *Controller) putLine(w http.ResponseWriter, r *http.Request) {
 	id, ok := httpx.PathID(w, r)
 	if !ok {
@@ -177,12 +204,15 @@ func (c *Controller) deleteLine(w http.ResponseWriter, r *http.Request) {
 func RegisterRoutes(mux *http.ServeMux, c *Controller, auth func(http.Handler) http.Handler) {
 	mux.Handle("GET /budget/household", auth(http.HandlerFunc(c.getHousehold)))
 	mux.Handle("PUT /budget/household", auth(http.HandlerFunc(c.putHousehold)))
+	mux.Handle("GET /budget/people", auth(http.HandlerFunc(c.listPeople)))
+	mux.Handle("GET /budget/categories", auth(http.HandlerFunc(c.listCategories)))
 	mux.Handle("GET /budget/plans", auth(http.HandlerFunc(c.listPlans)))
 	mux.Handle("POST /budget/plans", auth(http.HandlerFunc(c.createPlan)))
 	mux.Handle("GET /budget/plans/{month}", auth(http.HandlerFunc(c.getPlan)))
 	mux.Handle("PATCH /budget/plans/{month}", auth(http.HandlerFunc(c.patchPlan)))
 	mux.Handle("DELETE /budget/plans/{month}", auth(http.HandlerFunc(c.deletePlan)))
 	mux.Handle("POST /budget/plans/{month}/lines", auth(http.HandlerFunc(c.addLine)))
+	mux.Handle("POST /budget/plans/{month}/autofill", auth(http.HandlerFunc(c.autofill)))
 	mux.Handle("PUT /budget/lines/{id}", auth(http.HandlerFunc(c.putLine)))
 	mux.Handle("DELETE /budget/lines/{id}", auth(http.HandlerFunc(c.deleteLine)))
 }

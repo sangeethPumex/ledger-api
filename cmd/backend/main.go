@@ -156,10 +156,13 @@ func main() {
 	}
 	var members []member
 	handlers := map[int64]http.Handler{}
+	apis := map[int64]http.Handler{} // each user's own API, for a budget planner shared with a partner
 	for _, u := range users {
 		api := build(ctx, db.For(pool, u.ID), u, chatLLM, parseLLM, store, plannerDB, plannerFiles, team, yahooURL, ing)
 		members = append(members, member{u.Name, api})
+		apis[u.ID] = api
 		own := http.NewServeMux()
+		own.Handle("/budget/", budgetplan.Shared(budgetplan.NewService(db.For(pool, u.ID), budgetplan.Sources{}), api, func(id int64) http.Handler { return apis[id] }))
 		all := func() []member { return members }
 		own.Handle("GET /household", household(all))
 		own.Handle("GET /wedding-finance", weddingMoney(plannerDB, team, len(members)-1, all))
@@ -323,7 +326,7 @@ func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client,
 	dashboard.RegisterRoutes(mux, dashboard.NewController(dashSvc), auth)
 	brainjogger.RegisterRoutes(mux, brainjogger.NewController(jogSvc), auth)
 	budgets.RegisterRoutes(mux, budgets.NewController(budSvc), auth)
-	budgetplan.RegisterRoutes(mux, budgetplan.NewController(budgetplan.NewService(d)), auth)
+	budgetplan.RegisterRoutes(mux, budgetplan.NewController(budgetplan.NewService(d, budgetplan.Sources{Emis: emiSvc, Mandates: mandSvc, Cards: cardSvc, Funds: fundSvc, Profile: profSvc, Cats: catSvc})), auth)
 	insights.RegisterRoutes(mux, insights.NewController(insSvc), auth)
 	copilot.RegisterRoutes(mux, copilot.NewController(copSvc), auth)
 	views.RegisterRoutes(mux, views.NewController(viewSvc), auth)

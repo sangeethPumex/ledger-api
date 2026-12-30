@@ -39,7 +39,7 @@ func clean(t *testing.T, in LineInput) LineInput {
 // Needs DATABASE_TEST_URL.
 func TestHouseholdPlanAndLines(t *testing.T) {
 	d, ctx := dbtest.New(t), context.Background()
-	s := NewService(d)
+	s := NewService(d, Sources{})
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -179,7 +179,7 @@ func TestHouseholdPlanAndLines(t *testing.T) {
 
 func TestLineLimit(t *testing.T) {
 	d, ctx := dbtest.New(t), context.Background()
-	s := NewService(d)
+	s := NewService(d, Sources{})
 	if _, err := s.SaveHousehold(ctx, mustClean(t, household("A", "B", 0, 0, nil))); err != nil {
 		t.Fatal(err)
 	}
@@ -202,7 +202,7 @@ func TestLineLimit(t *testing.T) {
 func TestIsolation(t *testing.T) {
 	ctx := context.Background()
 	d1, d2 := dbtest.New(t), dbtest.New(t)
-	s1, s2 := NewService(d1), NewService(d2)
+	s1, s2 := NewService(d1, Sources{}), NewService(d2, Sources{})
 	if _, err := s1.SaveHousehold(ctx, mustClean(t, household("A", "B", 100, 0, nil))); err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +247,7 @@ func TestIsolation(t *testing.T) {
 func TestLinkedUser(t *testing.T) {
 	ctx := context.Background()
 	d, partner := dbtest.New(t), dbtest.New(t)
-	s := NewService(d)
+	s := NewService(d, Sources{})
 	h, err := s.SaveHousehold(ctx, mustClean(t, household("A", "B", 0, 0, &partner.UserID)))
 	if err != nil {
 		t.Fatal(err)
@@ -275,7 +275,7 @@ func mustClean(t *testing.T, in HouseholdInput) HouseholdInput {
 func TestRoutes(t *testing.T) {
 	d := dbtest.New(t)
 	mux := http.NewServeMux()
-	RegisterRoutes(mux, NewController(NewService(d)), func(h http.Handler) http.Handler { return h })
+	RegisterRoutes(mux, NewController(NewService(d, Sources{})), func(h http.Handler) http.Handler { return h })
 	call := func(method, path, body string, want int) map[string]any {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))

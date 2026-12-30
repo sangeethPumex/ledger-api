@@ -17,9 +17,12 @@ var (
 	ErrBadRef      = errors.New("that category or user does not exist")
 )
 
-type Service struct{ db *db.DB }
+type Service struct {
+	db  *db.DB
+	src Sources // only auto-fill reads these
+}
 
-func NewService(d *db.DB) *Service { return &Service{d} }
+func NewService(d *db.DB, src Sources) *Service { return &Service{d, src} }
 
 const planCols = `id, household_id, to_char(month, 'YYYY-MM') AS month, income_a_paise, income_b_paise, buffer_paise, note, created_at, updated_at`
 
@@ -34,11 +37,25 @@ func (s *Service) Household(ctx context.Context) (Household, error) {
 	}
 	h.Members, err = db.All[Member](ctx, s.db, `SELECT slot, name, linked_user_id, income_paise FROM ledger.budget_members
 		WHERE user_id = $1 AND household_id = $2 ORDER BY slot`, s.db.UserID, h.ID)
+	h.SharedWithMe = isGuest(ctx)
 	return h, err
 }
 
 // SaveHousehold creates the household or replaces its details and both partners, in one transaction.
 func (s *Service) SaveHousehold(ctx context.Context, in HouseholdInput) (Household, error) {
+	if isGuest(ctx) { // who the planner is shared with is the owner's to decide
+		h, err := s.Household(ctx)
+		if err != nil {
+			return Household{}, err
+		}
+		for i := range in.Members {
+			for _, m := range h.Members {
+				if m.Slot == in.Members[i].Slot {
+					in.Members[i].LinkedUserID = m.LinkedUserID
+				}
+			}
+		}
+	}
 	err := s.db.Tx(ctx, func(tx pgx.Tx) error {
 		var id bson.ObjectID
 		err := tx.QueryRow(ctx, `INSERT INTO ledger.budget_households (user_id, id, name, default_split, default_split_a_bp)
@@ -171,13 +188,7 @@ func (s *Service) AddLine(ctx context.Context, month string, in LineInput) (Line
 		if in.Position != nil {
 			pos = *in.Position
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO ledger.budget_lines (user_id, id, plan_id, position, name, bucket, category_id, owner, split_mode, split_a_bp,
-				amount_type, amount_paise, low_paise, high_paise, start_paise, settles_month, ends_month, on_card, note)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-				to_date($16 || '-01', 'YYYY-MM-DD'), to_date($17 || '-01', 'YYYY-MM-DD'), $18, $19)`,
-			s.db.UserID, id, plan, pos, in.Name, in.Bucket, in.CategoryID, in.Owner, in.SplitMode, *in.SplitABP,
-			in.AmountType, in.AmountPaise, in.LowPaise, in.HighPaise, in.StartPaise, in.SettlesMonth, in.EndsMonth, in.OnCard, in.Note)
-		return err
+		return s.insertLine(ctx, tx, id, plan, pos, in)
 	})
 	if db.IsMissingRef(err) {
 		return Line{}, ErrBadRef
@@ -186,6 +197,17 @@ func (s *Service) AddLine(ctx context.Context, month string, in LineInput) (Line
 		return Line{}, err
 	}
 	return s.line(ctx, id)
+}
+
+// insertLine writes a cleaned line into a plan.
+func (s *Service) insertLine(ctx context.Context, tx pgx.Tx, id, plan bson.ObjectID, pos int, in LineInput) error {
+	_, err := tx.Exec(ctx, `INSERT INTO ledger.budget_lines (user_id, id, plan_id, position, name, bucket, category_id, owner, split_mode, split_a_bp,
+			amount_type, amount_paise, low_paise, high_paise, start_paise, settles_month, ends_month, on_card, note)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+			to_date($16 || '-01', 'YYYY-MM-DD'), to_date($17 || '-01', 'YYYY-MM-DD'), $18, $19)`,
+		s.db.UserID, id, plan, pos, in.Name, in.Bucket, in.CategoryID, in.Owner, in.SplitMode, *in.SplitABP,
+		in.AmountType, in.AmountPaise, in.LowPaise, in.HighPaise, in.StartPaise, in.SettlesMonth, in.EndsMonth, in.OnCard, in.Note)
+	return err
 }
 
 // UpdateLine replaces a line's editable fields. ErrNotFound, ErrBadRef.

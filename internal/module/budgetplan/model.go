@@ -66,6 +66,7 @@ type Household struct {
 	DefaultSplit    string        `json:"default_split" db:"default_split"`
 	DefaultSplitABP int           `json:"default_split_a_bp" db:"default_split_a_bp"`
 	Members         []Member      `json:"members" db:"-"`
+	SharedWithMe    bool          `json:"shared_with_me" db:"-"` // the reader is a partner in someone else's planner
 }
 
 type Plan struct {
