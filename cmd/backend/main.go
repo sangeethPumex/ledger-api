@@ -236,7 +236,6 @@ func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client,
 	txSvc, err := transactions.NewService(ctx, d, rawSvc, vendSvc, catSvc, accSvc, cardSvc, parseLLM, parseLLM.Model)
 	check(err)
 	txSvc.Holder, txSvc.ParseHint = u.Holder, u.ParseHint
-	txSvc.OnInsert = cache.Clear
 	vendSvc.OnChange = txSvc.Resync
 	emiSvc := emis.NewService(d)
 	fundSvc := funds.NewService(d)
@@ -256,6 +255,9 @@ func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client,
 	dashSvc := dashboard.NewService(d, accSvc, cardSvc, profSvc, emiSvc, fundSvc, stockSvc, mandSvc, chatLLM)
 	snapSvc := snapshots.NewService(d, accSvc, cardSvc, emiSvc, fundSvc, stockSvc, profSvc)
 	dashSvc.UseSnapshots(snapSvc)
+	// A new or changed transaction reaches the daily rows (balance and net worth charts) in seconds, not at the next 15-minute turn.
+	snapSvc.OnRefresh, cache.OnWrite = cache.Clear, snapSvc.Poke
+	txSvc.OnInsert = func() { cache.Clear(); snapSvc.Poke() }
 	insSvc := insights.NewService(d)
 	copSvc := copilot.NewService(d, accSvc, cardSvc, profSvc, emiSvc, fundSvc, mandSvc, budSvc, catSvc, insSvc, snapSvc, jogSvc)
 	dashSvc.UseCopilot(copSvc)

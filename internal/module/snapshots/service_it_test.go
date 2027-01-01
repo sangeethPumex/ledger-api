@@ -64,4 +64,16 @@ func TestBackfillAndTick(t *testing.T) {
 	if len(rows) != 6 || rows[5].Source != SourceLive || rows[5].Owed == nil || rows[5].SpentMonth != 10_000 {
 		t.Fatalf("after tick: %+v", rows)
 	}
+
+	// A transaction that arrives late reaches days already written, and a live day keeps its market values.
+	_, err = d.Exec(ctx, `UPDATE ledger.daily_snapshots SET source = 'live', other_value_paise = 700 WHERE user_id = $1 AND day = '2026-10-04'`, d.UserID)
+	must(err)
+	add("expense", "debit", 2_000, 2)
+	must(s.Resettle(ctx, now))
+	rows, err = s.Range(ctx, "2026-10-01", "2026-10-04")
+	must(err)
+	if rows[1].Spent != 12_000 || rows[1].Cash != 88_000 || rows[3].SpentMonth != 12_000 || rows[3].Cash != 108_000 ||
+		rows[3].Source != SourceLive || rows[3].Other.Value != 700 || rows[3].NetWorth != 108_700 {
+		t.Fatalf("after a late transaction: %+v", rows)
+	}
 }

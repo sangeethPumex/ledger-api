@@ -15,6 +15,8 @@ const maxEntries = 100 // custom date ranges make new keys; past this the cache 
 type Cache struct {
 	ttl   time.Duration
 	paths map[string]bool
+	// OnWrite runs after a write passed through; may be nil.
+	OnWrite func()
 
 	mu    sync.Mutex
 	gen   uint64 // bumped by Clear, so a reply computed across a write is not kept
@@ -48,7 +50,12 @@ func (c *Cache) Wrap(next http.Handler) http.Handler {
 		// The list searches are POSTs that only read.
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && !strings.HasSuffix(r.URL.Path, "/search") {
 			c.Clear()
-			defer c.Clear()
+			defer func() {
+				c.Clear()
+				if c.OnWrite != nil {
+					c.OnWrite()
+				}
+			}()
 		}
 		if r.Method != http.MethodGet || !c.paths[r.URL.Path] {
 			next.ServeHTTP(w, r)

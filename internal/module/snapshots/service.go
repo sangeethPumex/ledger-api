@@ -28,10 +28,14 @@ type Service struct {
 	funds    *funds.Service
 	stocks   *stocks.Service
 	profile  *profile.Service
+
+	changed chan struct{} // a write is waiting to reach the rows
+	// OnRefresh runs after the rows were brought up to date with a change; may be nil.
+	OnRefresh func()
 }
 
 func NewService(d *db.DB, a *accounts.Service, c *cards.Service, e *emis.Service, f *funds.Service, st *stocks.Service, p *profile.Service) *Service {
-	return &Service{db: d, accounts: a, cards: c, emis: e, funds: f, stocks: st, profile: p}
+	return &Service{db: d, accounts: a, cards: c, emis: e, funds: f, stocks: st, profile: p, changed: make(chan struct{}, 1)}
 }
 
 type total struct {
@@ -353,11 +357,56 @@ func (s *Service) Finalize(ctx context.Context, day string) error {
 		return err
 	}
 	if len(old) == 1 && old[0].Source == SourceLive {
-		o := old[0]
-		sn.Stocks, sn.MF, sn.Other, sn.Owed, sn.CardUsed, sn.Valuation, sn.Source = o.Stocks, o.MF, o.Other, o.Owed, o.CardUsed, o.Valuation, o.Source
-		sn.Seal()
+		keepMarket(&sn, old[0])
 	}
 	return s.put(ctx, sn)
+}
+
+// Resettle brings every past day back in line with the transactions: balances, spending and income are rebuilt, so a late,
+// imported, edited or deleted transaction reaches the charts. A live row keeps the market values it had, as in Finalize.
+func (s *Service) Resettle(ctx context.Context, now time.Time) error {
+	first, err := s.FirstDay(ctx, now)
+	if err != nil {
+		return err
+	}
+	yday := Day(now.AddDate(0, 0, -1))
+	if first == "" || first > yday {
+		return nil
+	}
+	built, err := s.history(ctx, DaysBetween(first, yday))
+	if err != nil {
+		return err
+	}
+	old, err := s.Range(ctx, first, yday)
+	if err != nil {
+		return err
+	}
+	live := map[string]Snapshot{}
+	for _, o := range old {
+		if o.Source == SourceLive {
+			live[o.Date] = o
+		}
+	}
+	for i := range built {
+		if o, ok := live[built[i].Date]; ok {
+			keepMarket(&built[i], o)
+		}
+	}
+	return s.put(ctx, built...)
+}
+
+// keepMarket gives a rebuilt day the figures only its live row knew.
+func keepMarket(sn *Snapshot, o Snapshot) {
+	sn.Stocks, sn.MF, sn.Other, sn.Owed, sn.CardUsed, sn.Valuation, sn.Source = o.Stocks, o.MF, o.Other, o.Owed, o.CardUsed, o.Valuation, o.Source
+	sn.Seal()
+}
+
+// Poke says the money data changed, so Run should refresh the rows now rather than at its next turn. Non-blocking.
+func (s *Service) Poke() {
+	select {
+	case s.changed <- struct{}{}:
+	default: // a refresh is already waiting
+	}
 }
 
 // Tick keeps the table current: fills any missing past days, settles yesterday once, and rewrites today from live figures.
@@ -400,18 +449,29 @@ func (s *Service) Tick(ctx context.Context, now time.Time) error {
 	return s.put(ctx, *sn)
 }
 
-// Run ticks now and then every interval until ctx ends.
+// Run ticks now, every interval and soon after a Poke, until ctx ends. At start and after a Poke it also resettles past days.
 func (s *Service) Run(ctx context.Context, every time.Duration) {
 	t := time.NewTicker(every)
 	defer t.Stop()
+	stale := true // rows written before this start may predate changes to their transactions
 	for {
 		if appuse.Allow(false) {
 			tctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 			done := cwlog.Job(ctx, "snapshots")
-			err := s.Tick(tctx, time.Now())
+			var err error
+			if stale {
+				if err = s.Resettle(tctx, time.Now()); err == nil {
+					stale = false
+				}
+			}
+			if err == nil {
+				err = s.Tick(tctx, time.Now())
+			}
 			done(err)
 			if err != nil {
 				log.Printf("snapshots: %v", err)
+			} else if s.OnRefresh != nil {
+				s.OnRefresh()
 			}
 			cancel()
 		}
@@ -419,6 +479,17 @@ func (s *Service) Run(ctx context.Context, every time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-s.changed:
+			stale = true
+			select { // let a burst of writes finish, then refresh once
+			case <-ctx.Done():
+				return
+			case <-time.After(3 * time.Second):
+			}
+			select {
+			case <-s.changed:
+			default:
+			}
 		}
 	}
 }
