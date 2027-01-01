@@ -20,7 +20,8 @@ func carry(month string, lines []Line) []LineInput {
 		split := l.SplitABP
 		out = append(out, LineInput{Name: l.Name, Bucket: l.Bucket, CategoryID: l.CategoryID, Owner: l.Owner, SplitMode: l.SplitMode, SplitABP: &split,
 			AmountType: l.AmountType, AmountPaise: l.AmountPaise, LowPaise: l.LowPaise, HighPaise: l.HighPaise, StartPaise: l.StartPaise,
-			SettlesMonth: l.SettlesMonth, EndsMonth: l.EndsMonth, OnCard: l.OnCard, Note: l.Note})
+			SettlesMonth: l.SettlesMonth, EndsMonth: l.EndsMonth, OnCard: l.OnCard, Note: l.Note,
+			AccountID: l.AccountID, VendorID: l.VendorID})
 	}
 	return out
 }

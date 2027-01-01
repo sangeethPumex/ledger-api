@@ -58,6 +58,8 @@ type Member struct {
 	Name         string `json:"name" db:"name"`
 	LinkedUserID *int64 `json:"linked_user_id" db:"linked_user_id"`
 	IncomePaise  int64  `json:"income_paise" db:"income_paise"`
+	// Set on its own (SetSalaryAccount), so saving the household keeps it.
+	SalaryAccountID *bson.ObjectID `json:"salary_account_id" db:"salary_account_id"`
 }
 
 type Household struct {
@@ -100,6 +102,8 @@ type Line struct {
 	EndsMonth    *string        `json:"ends_month" db:"ends_month"`       // YYYY-MM
 	OnCard       bool           `json:"on_card" db:"on_card"`
 	Note         string         `json:"note" db:"note"`
+	AccountID    *bson.ObjectID `json:"account_id" db:"account_id"` // the account that pays it
+	VendorID     *bson.ObjectID `json:"vendor_id" db:"vendor_id"`
 
 	// Worked out for the plan's month, never stored.
 	Effective Range `json:"effective" db:"-"`
@@ -125,6 +129,8 @@ type LineInput struct {
 	EndsMonth    *string        `json:"ends_month"`
 	OnCard       bool           `json:"on_card"`
 	Note         string         `json:"note"`
+	AccountID    *bson.ObjectID `json:"account_id"`
+	VendorID     *bson.ObjectID `json:"vendor_id"`
 }
 
 // ParseMonth checks a YYYY-MM string.

@@ -14,7 +14,7 @@ var (
 	ErrNoHousehold = errors.New("set up the household first")
 	ErrExists      = errors.New("a plan for that month already exists")
 	ErrTooMany     = errors.New("a plan can hold at most 200 lines")
-	ErrBadRef      = errors.New("that category or user does not exist")
+	ErrBadRef      = errors.New("that category, account, vendor or user does not exist")
 )
 
 type Service struct {
@@ -27,7 +27,7 @@ func NewService(d *db.DB, src Sources) *Service { return &Service{d, src} }
 const planCols = `id, household_id, to_char(month, 'YYYY-MM') AS month, income_a_paise, income_b_paise, buffer_paise, note, status, created_at, updated_at`
 
 const lineCols = `id, position, name, bucket, category_id, owner, split_mode, split_a_bp, amount_type, amount_paise, low_paise, high_paise, start_paise,
-	to_char(settles_month, 'YYYY-MM') AS settles_month, to_char(ends_month, 'YYYY-MM') AS ends_month, on_card, note`
+	to_char(settles_month, 'YYYY-MM') AS settles_month, to_char(ends_month, 'YYYY-MM') AS ends_month, on_card, note, account_id, vendor_id`
 
 // Household is the owner's household with both partners, or ErrNotFound before it has been set up.
 func (s *Service) Household(ctx context.Context) (Household, error) {
@@ -35,7 +35,7 @@ func (s *Service) Household(ctx context.Context) (Household, error) {
 	if err != nil {
 		return Household{}, err
 	}
-	h.Members, err = db.All[Member](ctx, s.db, `SELECT slot, name, linked_user_id, income_paise FROM ledger.budget_members
+	h.Members, err = db.All[Member](ctx, s.db, `SELECT slot, name, linked_user_id, income_paise, salary_account_id FROM ledger.budget_members
 		WHERE user_id = $1 AND household_id = $2 ORDER BY slot`, s.db.UserID, h.ID)
 	h.SharedWithMe = isGuest(ctx)
 	return h, err
@@ -210,11 +210,11 @@ func (s *Service) AddLine(ctx context.Context, month string, in LineInput) (Line
 // insertLine writes a cleaned line into a plan.
 func (s *Service) insertLine(ctx context.Context, tx pgx.Tx, id, plan bson.ObjectID, pos int, in LineInput) error {
 	_, err := tx.Exec(ctx, `INSERT INTO ledger.budget_lines (user_id, id, plan_id, position, name, bucket, category_id, owner, split_mode, split_a_bp,
-			amount_type, amount_paise, low_paise, high_paise, start_paise, settles_month, ends_month, on_card, note)
+			amount_type, amount_paise, low_paise, high_paise, start_paise, settles_month, ends_month, on_card, note, account_id, vendor_id)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-			to_date($16 || '-01', 'YYYY-MM-DD'), to_date($17 || '-01', 'YYYY-MM-DD'), $18, $19)`,
+			to_date($16 || '-01', 'YYYY-MM-DD'), to_date($17 || '-01', 'YYYY-MM-DD'), $18, $19, $20, $21)`,
 		s.db.UserID, id, plan, pos, in.Name, in.Bucket, in.CategoryID, in.Owner, in.SplitMode, *in.SplitABP,
-		in.AmountType, in.AmountPaise, in.LowPaise, in.HighPaise, in.StartPaise, in.SettlesMonth, in.EndsMonth, in.OnCard, in.Note)
+		in.AmountType, in.AmountPaise, in.LowPaise, in.HighPaise, in.StartPaise, in.SettlesMonth, in.EndsMonth, in.OnCard, in.Note, in.AccountID, in.VendorID)
 	return err
 }
 
@@ -226,9 +226,9 @@ func (s *Service) UpdateLine(ctx context.Context, id bson.ObjectID, in LineInput
 		}
 		_, err := tx.Exec(ctx, `UPDATE ledger.budget_lines SET position = coalesce($3, position), name = $4, bucket = $5, category_id = $6, owner = $7,
 			split_mode = $8, split_a_bp = $9, amount_type = $10, amount_paise = $11, low_paise = $12, high_paise = $13, start_paise = $14,
-			settles_month = to_date($15 || '-01', 'YYYY-MM-DD'), ends_month = to_date($16 || '-01', 'YYYY-MM-DD'), on_card = $17, note = $18
+			settles_month = to_date($15 || '-01', 'YYYY-MM-DD'), ends_month = to_date($16 || '-01', 'YYYY-MM-DD'), on_card = $17, note = $18, account_id = $19, vendor_id = $20
 		WHERE user_id = $1 AND id = $2`, s.db.UserID, id, in.Position, in.Name, in.Bucket, in.CategoryID, in.Owner, in.SplitMode, *in.SplitABP,
-			in.AmountType, in.AmountPaise, in.LowPaise, in.HighPaise, in.StartPaise, in.SettlesMonth, in.EndsMonth, in.OnCard, in.Note)
+			in.AmountType, in.AmountPaise, in.LowPaise, in.HighPaise, in.StartPaise, in.SettlesMonth, in.EndsMonth, in.OnCard, in.Note, in.AccountID, in.VendorID)
 		return err
 	})
 	if db.IsMissingRef(err) {

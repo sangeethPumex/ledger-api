@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
+
 	"ledger-backend/internal/db"
 	"ledger-backend/internal/httpx"
 )
@@ -76,6 +78,38 @@ func (c *Controller) listCategories(w http.ResponseWriter, r *http.Request) {
 	out, err := c.svc.src.Cats.List(r.Context())
 	if !fail(w, "list categories", err) {
 		httpx.WriteJSON(w, 200, out)
+	}
+}
+
+func (c *Controller) listAccounts(w http.ResponseWriter, r *http.Request) {
+	out, err := c.svc.Accounts(r.Context())
+	if !fail(w, "list accounts", err) {
+		httpx.WriteJSON(w, 200, out)
+	}
+}
+
+func (c *Controller) listVendors(w http.ResponseWriter, r *http.Request) {
+	out, err := c.svc.Vendors(r.Context())
+	if !fail(w, "list vendors", err) {
+		httpx.WriteJSON(w, 200, out)
+	}
+}
+
+func (c *Controller) putSalaryAccount(w http.ResponseWriter, r *http.Request) {
+	slot := r.PathValue("slot")
+	if slot != "a" && slot != "b" {
+		httpx.Err(w, 400, "slot must be a or b")
+		return
+	}
+	var in struct {
+		AccountID *bson.ObjectID `json:"account_id"`
+	}
+	if !httpx.Decode(w, r, &in) {
+		return
+	}
+	h, err := c.svc.SetSalaryAccount(r.Context(), slot, in.AccountID)
+	if !fail(w, "save the salary account", err) {
+		httpx.WriteJSON(w, 200, h)
 	}
 }
 
@@ -271,6 +305,9 @@ func RegisterRoutes(mux *http.ServeMux, c *Controller, auth func(http.Handler) h
 	mux.Handle("PUT /budget/household", auth(http.HandlerFunc(c.putHousehold)))
 	mux.Handle("GET /budget/people", auth(http.HandlerFunc(c.listPeople)))
 	mux.Handle("GET /budget/categories", auth(http.HandlerFunc(c.listCategories)))
+	mux.Handle("GET /budget/accounts", auth(http.HandlerFunc(c.listAccounts)))
+	mux.Handle("GET /budget/vendors", auth(http.HandlerFunc(c.listVendors)))
+	mux.Handle("PUT /budget/members/{slot}/salary-account", auth(http.HandlerFunc(c.putSalaryAccount)))
 	mux.Handle("GET /budget/plans", auth(http.HandlerFunc(c.listPlans)))
 	mux.Handle("POST /budget/plans", auth(http.HandlerFunc(c.createPlan)))
 	mux.Handle("GET /budget/plans/{month}", auth(http.HandlerFunc(c.getPlan)))
