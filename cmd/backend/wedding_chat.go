@@ -42,6 +42,9 @@ var weddingTools = []nim.Tool{
 func wtool(name, desc string, props map[string]any, required ...string) nim.Tool {
 	t := nim.Tool{Type: "function"}
 	t.Function.Name, t.Function.Description = name, desc
+	if required == nil {
+		required = []string{} // see the finance chat's tool()
+	}
 	t.Function.Parameters = map[string]any{"type": "object", "properties": props, "required": required}
 	return t
 }

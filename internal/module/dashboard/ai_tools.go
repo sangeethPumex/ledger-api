@@ -17,6 +17,9 @@ import (
 func tool(name, desc string, props map[string]any, required ...string) nim.Tool {
 	t := nim.Tool{Type: "function"}
 	t.Function.Name, t.Function.Description = name, desc
+	if required == nil {
+		required = []string{} // null is not valid JSON Schema, and some model servers reject the whole request for it
+	}
 	t.Function.Parameters = map[string]any{"type": "object", "properties": props, "required": required}
 	return t
 }
@@ -39,6 +42,7 @@ var aiTools = []nim.Tool{
 		map[string]any{"amount": map[string]any{"type": "number", "description": "rupees"}}, "amount"),
 	tool("upcoming_money", "Money in and out over the next days, each known payment, and the lowest projected balance.",
 		map[string]any{"days": map[string]any{"type": "integer", "description": "1-90, default 7"}}),
+	tool("open_findings", "What the app has noticed by itself and is still open: problems, predictions, suggestions and questions for the user. Use for \"anything wrong?\", \"what should I do?\" or \"any tips?\".", map[string]any{}),
 	tool("remember", "Save one lasting goal or preference the user just stated (for example a savings target). Not for questions or one-off facts.",
 		map[string]any{"fact": strProp("one short sentence in the user's words, at most 200 characters")}, "fact"),
 }
@@ -238,6 +242,12 @@ func (s *Service) runTool(ctx context.Context, tc nim.ToolCall, now time.Time) s
 		amount, _ := args["amount"].(float64)
 		days, _ := args["days"].(float64)
 		res, err = s.copilot.Tool(ctx, tc.Function.Name, amount, a.Date, int(days), now)
+	case "open_findings":
+		if s.findings == nil {
+			err = errors.New("not available")
+			break
+		}
+		res, err = s.findings(ctx)
 	case "remember":
 		if err = s.profile.Remember(ctx, a.Fact); err == nil {
 			res = map[string]string{"saved": a.Fact}
@@ -255,3 +265,6 @@ func mustJSON(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+// UseFindings lets the chat read what the investigator has open.
+func (s *Service) UseFindings(f func(context.Context) (any, error)) { s.findings = f }

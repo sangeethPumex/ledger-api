@@ -39,9 +39,8 @@ func counts(ctx context.Context, d *db.DB) string {
 
 func main() {
 	_ = godotenv.Load(".env")
-	model := os.Getenv("GEMINI_MODEL")
-	llm := nim.New("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", os.Getenv("GEMINI_API_KEY"), model)
-	llm.MinGap = nim.GapFromEnv("GEMINI_MIN_GAP_SECONDS")
+	llm, _, err := nim.FromEnv()
+	check(err)
 	ctx := context.Background()
 	pool, err := db.Open(ctx, os.Getenv("DATABASE_URL"))
 	check(err)

@@ -103,8 +103,8 @@ VALUES ('me', 'NAME ON BANK ACCOUNT', sha256(convert_to('<phone ingest key>', 'U
 | `SLEEP_WHEN_IDLE` | no | `1` only on a database billed by awake time (Neon): background jobs then run only while the app is in use |
 | `PORT` | yes | HTTP port (the Dockerfile exposes 8081) |
 | `GEMINI_MIN_GAP_SECONDS` | no | Spacing between Gemini parse calls (default 6, decimals allowed). Lower it only if your Gemini rate limit allows |
-| `KRUTRIM_API_KEY` | no | parse messages with Krutrim (OpenAI-style) instead of Gemini; `KRUTRIM_MODEL` (default `Meta-Llama-3.3-70B-Instruct`) and `KRUTRIM_MIN_GAP_SECONDS` (default 6) tune it |
-| `GEMINI_API_KEY`, `GEMINI_MODEL` | yes | LLM used to parse messages into transactions and for dashboard chat |
+| `KRUTRIM_API_KEY` | no | run parsing and chat on Krutrim instead of Gemini. `KRUTRIM_MODEL` (parsing, default `gpt-oss-20b`), `KRUTRIM_CHAT_MODEL` (chat, default `gpt-oss-120b`), `KRUTRIM_MIN_GAP_SECONDS` (parse spacing, default 6) |
+| `GEMINI_API_KEY`, `GEMINI_MODEL` | unless `KRUTRIM_API_KEY` is set | LLM used to parse messages into transactions and for dashboard chat |
 | `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT` | for push | Generate with `go run ./cmd/vapidgen` |
 | `MONGODB_URI`, `MONGODB_DB` | for the planner | The wedding planner database (`MONGODB_DB` defaults to `wedding`). Without it the planner pages other than its dashboard answer 503 |
 | `S3_BUCKET`, `AWS_REGION` | for uploads | Without a bucket, file uploads answer 503 |
@@ -232,3 +232,10 @@ It only reads MongoDB, creates the users (each `<NAME>_SECRET` becomes the phone
 
 - `finance-frontend`: the Next.js app. It signs people in with a username or email and a password, then calls this API with their session.
 - `ledger-api`: receives the SMS and writes raw messages for this service to parse.
+
+## What the app notices by itself
+
+`internal/module/findings` runs hourly and after new messages are parsed. Code detects issues, predictions, suggestions and questions
+(unknown payees, double charges, dearer or untracked bills, budget and cash forecasts, card bills, old debts, spare cash) and writes every
+figure. The chat model then guesses categories, adds advice and writes a daily briefing; AI text containing a figure that is not in the
+facts is dropped. Payee names and amounts are sent to the model. The web app shows them above each page (`GET /findings`).

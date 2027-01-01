@@ -43,6 +43,7 @@ type Service struct {
 	llm      Chatter
 	snaps    *snapshots.Service // daily rows; nil in tests
 	copilot  *copilot.Service   // deterministic safe-to-spend and purchase answers; nil in tests
+	findings func(context.Context) (any, error) // what the investigator has open; nil in tests
 	wedding  copilot.WeddingSpend
 
 	sumMu sync.Mutex

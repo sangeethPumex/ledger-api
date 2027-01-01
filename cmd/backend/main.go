@@ -35,6 +35,7 @@ import (
 	"ledger-backend/internal/module/dashboard"
 	"ledger-backend/internal/module/debts"
 	"ledger-backend/internal/module/emis"
+	"ledger-backend/internal/module/findings"
 	"ledger-backend/internal/module/funds"
 	"ledger-backend/internal/module/insights"
 	"ledger-backend/internal/module/mandates"
@@ -94,23 +95,14 @@ func main() {
 		cwlog.Flush()
 		os.Exit(0)
 	}()
-	model := mustEnv("GEMINI_MODEL") // gemini-3.1-flash-lite: 15 requests/min, 500/day, 250K tokens/min on the free tier
 	port := mustEnv("PORT")
 	// One budget for connecting, migrating and building every user's services; a sleeping database needs a few seconds to wake.
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
-	// Gemini (OpenAI-compatible endpoint) does both jobs: parsing messages into transactions and the dashboard chat.
-	// Each job has its own client, so a parsing backlog never makes the chat side wait for a pacing slot.
-	const geminiURL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-	key := mustEnv("GEMINI_API_KEY")
-	chatLLM := nim.New(geminiURL, key, model)
-	parseLLM := nim.New(geminiURL, key, model)
-	parseLLM.MinGap = nim.GapFromEnv("GEMINI_MIN_GAP_SECONDS")
-	// Message parsing runs on Krutrim instead when KRUTRIM_API_KEY is set.
-	if k := os.Getenv("KRUTRIM_API_KEY"); k != "" {
-		parseLLM = nim.New("https://cloud.olakrutrim.com/v1/chat/completions", k, envOr("KRUTRIM_MODEL", "Meta-Llama-3.3-70B-Instruct"))
-		parseLLM.MinGap = nim.GapFromEnv("KRUTRIM_MIN_GAP_SECONDS")
+	parseLLM, chatLLM, err := nim.FromEnv()
+	if err != nil {
+		log.Fatal(err)
 	}
 	yahooURL := os.Getenv("YAHOO_CHART_URL")
 	if yahooURL == "" {
@@ -266,6 +258,16 @@ func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client,
 	linkSvc := weddinglinks.NewService(d)
 	dashSvc.UseWeddingSpend(linkSvc.ByDay)
 	copSvc.UseWeddingSpend(linkSvc.ByDay)
+	// The investigator: what is wrong, what is coming and what to ask, shown on the pages it concerns.
+	findSvc := findings.NewService(d, copSvc, insSvc, vendSvc, accSvc, catSvc, mandSvc, chatLLM)
+	dashSvc.UseFindings(func(ctx context.Context) (any, error) {
+		fs, err := findSvc.Open(ctx, 20)
+		if err != nil {
+			return nil, err
+		}
+		return copilot.RupeeView(fs)
+	})
+	go findSvc.Run(jobs, time.Hour)
 	// Rules run every 15 minutes and whenever a parsed message lands.
 	go copSvc.Run(jobs, 15*time.Minute)
 	// One row per day (balances, holdings, net worth, spending): fills the past from the transactions, then keeps today's row live.
@@ -309,6 +311,7 @@ func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client,
 			txSvc.ParsePending(pctx)
 			done(nil)
 			copSvc.Poke()
+			findSvc.Poke()
 			pcancel()
 		}
 	}()
@@ -333,6 +336,7 @@ func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client,
 	budgetplan.RegisterRoutes(mux, budgetplan.NewController(budgetplan.NewService(d, budgetplan.Sources{Emis: emiSvc, Mandates: mandSvc, Cards: cardSvc, Funds: fundSvc, Profile: profSvc, Cats: catSvc})), auth)
 	insights.RegisterRoutes(mux, insights.NewController(insSvc), auth)
 	copilot.RegisterRoutes(mux, copilot.NewController(copSvc), auth)
+	findings.RegisterRoutes(mux, findSvc, auth) // answering changes data, so it clears the cache
 	views.RegisterRoutes(mux, views.NewController(viewSvc), auth)
 	snapshots.RegisterRoutes(mux, snapshots.NewController(snapSvc), auth)
 	cardimport.RegisterRoutes(mux, cardimport.NewController(cardimport.NewService(d, cardSvc, vendSvc)), auth)

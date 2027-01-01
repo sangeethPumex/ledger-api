@@ -9,7 +9,7 @@ import (
 )
 
 // PromptVersion is stored on every transaction; bump it when the prompt changes.
-const PromptVersion = "v4"
+const PromptVersion = "v5"
 
 var ist = time.FixedZone("IST", 5*3600+1800)
 
@@ -41,6 +41,7 @@ upi_id (payee/sender UPI id like name@bank if present, else ""),
 suggested_category (pick exactly one from: ` + strings.Join(categories, ", ") + `; "" if none fits).
 
 Rules:
+- Only money that has already moved is a transaction. A notice of a future or scheduled debit ("will be debited", e-mandate or autopay reminders), a declined or failed payment, and a statement or due-date reminder are all is_transaction false.
 - Amount is the money moved. Ignore "Bal", "BAL-Rs", "Avl Bal". Formats: Rs 125.71, Rs.8500, Rs:246.00.
 - Dates are day-first; a 2-digit year is 20xx. 22/10/26, 26Oct26, 26OCT2026, 08-10-2026 are all October 2026. Never swap day and month.
 - account_last4 follows A/c, AC, a/c, X, XX or *, e.g. "A/c XX2411", "A/C *5963", "AC 9959".
