@@ -36,6 +36,17 @@ func TestAggregate(t *testing.T) {
 	add("refund", "credit", 5, 3, nil, "")              // never counted
 	add("expense", "debit", 9999, 25, nil, "")          // outside the window
 	add("card_bill_payment", "debit", 4000, 4, nil, "") // only in cardPayments
+	card := bson.NewObjectID()
+	if _, err := d.Exec(ctx, `INSERT INTO ledger.credit_cards (user_id, id, name) VALUES ($1, $2, 'Visa')`, d.UserID, card); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(ctx, `UPDATE ledger.transactions SET card_id = $2 WHERE user_id = $1 AND raw_vendor = 'Shop'`, d.UserID, card); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(ctx, `INSERT INTO ledger.card_payments (user_id, id, card_id, amount_paise, paid_at, note, adjusted_paise, created_at)
+		VALUES ($1, $2, $3, 1500, $4, '', 0, $4)`, d.UserID, bson.NewObjectID(), card, time.Date(2026, 10, 5, 0, 0, 0, 0, ist.Loc)); err != nil {
+		t.Fatal(err)
+	}
 	s := &Service{db: d}
 	from, to := time.Date(2026, 10, 1, 0, 0, 0, 0, ist.Loc), time.Date(2026, 10, 10, 0, 0, 0, 0, ist.Loc)
 	flows, days, err := s.aggregate(ctx, from, to)
@@ -52,7 +63,7 @@ func TestAggregate(t *testing.T) {
 		}
 		got[f.ID.Dir+"/"+f.ID.Name] = f.Paise
 	}
-	want := map[string]int64{"in/ACME": 100000, "out/Food": 2000, "out/Uncategorised": 500, "out/EMIs": 7000}
+	want := map[string]int64{"in/ACME": 100000, "out/Food": 2000, "out/Uncategorised": 500, "out/EMIs": 7000, "card/Charged to card": 500}
 	if len(got) != len(want) {
 		t.Fatalf("flows %v", got)
 	}
@@ -65,7 +76,7 @@ func TestAggregate(t *testing.T) {
 		t.Errorf("days %+v", days)
 	}
 	bills, err := s.cardPayments(ctx, from, to, names{})
-	if err != nil || bills == nil || bills.Paise != 4000 || bills.Count != 1 {
+	if err != nil || bills == nil || bills.Paise != 5500 || bills.Count != 2 {
 		t.Errorf("card payments %+v %v", bills, err)
 	}
 	recent, err := s.recent(ctx, Range{From: from, To: to}, names{}, 3)

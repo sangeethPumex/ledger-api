@@ -103,7 +103,7 @@ const counted = `WITH line AS (
 	)`
 
 // aggregate classifies a window of transactions: totals per flow (income by payer, spend by category, and spend per vendor with
-// investments left out, under dir "vendor") each with its biggest transactions, and spend per IST day with the day's biggest.
+// investments left out, under dir "vendor", and what was bought on a credit card under dir "card") each with its biggest transactions, and spend per IST day with the day's biggest.
 // Two queries in one round trip.
 func (s *Service) aggregate(ctx context.Context, from, to time.Time) (flows []flowDoc, days []dayDoc, err error) {
 	args := []any{s.db.UserID, from.UTC(), to.UTC(), investPattern}
@@ -112,6 +112,8 @@ func (s *Service) aggregate(ctx context.Context, from, to time.Time) (flows []fl
 			SELECT dir, name, id, label, at, paise, account_id, card_id FROM named
 			UNION ALL
 			SELECT 'vendor', label, id, label, at, paise, account_id, card_id FROM named WHERE dir = 'out' AND cat !~* $4
+			UNION ALL
+			SELECT 'card', 'Charged to card', id, label, at, paise, account_id, card_id FROM named WHERE dir = 'out' AND card_id IS NOT NULL
 		), ranked AS (
 			SELECT *, row_number() OVER (PARTITION BY dir, name ORDER BY paise DESC, id) AS n FROM grouped
 		)
@@ -140,8 +142,8 @@ func (s *Service) aggregate(ctx context.Context, from, to time.Time) (flows []fl
 	return flows, days, s.db.SendBatch(ctx, b).Close()
 }
 
-// cardPayments sums the bill payments (type card_bill_payment, money going out) of a window, with the biggest ones. nil when there are none.
-// They are left out of aggregate on purpose: the card purchases they settle are counted as spending already.
+// cardPayments sums the bill payments of a window, with the biggest ones: bank debits of type card_bill_payment and the ones recorded
+// by hand, as the cards page counts them. nil when there are none. aggregate leaves them out: they are not new spending.
 func (s *Service) cardPayments(ctx context.Context, from, to time.Time, n names) (*Flow, error) {
 	type bill struct {
 		ID    bson.ObjectID  `db:"id"`
@@ -157,13 +159,19 @@ func (s *Service) cardPayments(ctx context.Context, from, to time.Time, n names)
 	// The window functions count and total every payment before the limit keeps the biggest.
 	got, err := db.All[bill](ctx, s.db, `SELECT id, paid_card_id, raw_vendor, received_at, amount_paise, account_id, card_id,
 			count(*) OVER () AS count, (sum(amount_paise) OVER ())::bigint AS total
-		FROM ledger.transactions
-		WHERE user_id = $1 AND occurred_at >= $2 AND occurred_at < $3 AND type = 'card_bill_payment' AND direction <> 'credit'
+		FROM (
+			SELECT id, paid_card_id, raw_vendor, received_at, amount_paise, account_id, card_id
+			FROM ledger.transactions
+			WHERE user_id = $1 AND occurred_at >= $2 AND occurred_at < $3 AND type = 'card_bill_payment' AND direction <> 'credit'
+			UNION ALL
+			SELECT id, card_id, '', paid_at, amount_paise, account_id, NULL
+			FROM ledger.card_payments WHERE user_id = $1 AND paid_at >= $2 AND paid_at < $3
+		) p
 		ORDER BY amount_paise DESC, id LIMIT 8`, s.db.UserID, from.UTC(), to.UTC())
 	if err != nil || len(got) == 0 {
 		return nil, err
 	}
-	f := &Flow{ID: "out-card-payments", Name: "Credit card payments", Tone: "card", Paise: got[0].Total, Count: got[0].Count, Txns: make([]TxnView, 0, len(got))}
+	f := &Flow{ID: billsID, Name: "Credit card bills", Tone: "card", Paise: got[0].Total, Count: got[0].Count, Txns: make([]TxnView, 0, len(got))}
 	for _, t := range got {
 		label := t.Raw
 		if t.Paid != nil && n.card[*t.Paid] != "" {
@@ -174,6 +182,16 @@ func (s *Service) cardPayments(ctx context.Context, from, to time.Time, n names)
 		f.Txns = append(f.Txns, TxnView{ID: t.ID.Hex(), Vendor: label, Source: n.source(t.Acc, t.Card), At: t.At.UTC().Format(time.RFC3339), Paise: t.Paise})
 	}
 	return f, nil
+}
+
+// charged is the card purchases of a window as the chart's source node, nil when there are none.
+func (n names) charged(docs []flowDoc) *Flow {
+	f := n.flows(docs, "card")
+	if len(f) == 0 {
+		return nil
+	}
+	f[0].ID, f[0].Tone = chargedID, "card"
+	return &f[0]
 }
 
 type names struct{ acc, card map[bson.ObjectID]string }
@@ -387,10 +405,9 @@ func (s *Service) Get(ctx context.Context, r Range, key string, now time.Time) (
 	if prof.Prior.YM == now.In(ist.Loc).Format("2006-01") && !now.Before(r.From) && now.Before(r.To) {
 		earlierIncome, earlierSpent = paise(prof.Prior.Income), paise(prof.Prior.Spent)
 	}
-	cf := buildCashflow(n.flows(flowDocs, "in"), n.flows(flowDocs, "out"), earlierIncome, earlierSpent)
+	cf := buildCashflow(n.flows(flowDocs, "in"), n.flows(flowDocs, "out"), n.charged(flowDocs), cardPay, earlierIncome, earlierSpent)
 	cf.Vendors = topFlows(n.flows(flowDocs, "vendor"), 7, "Other", "spend")
 	cf.Daily = fillDays(periodDays, r, now)
-	cf.CardPayments = cardPay
 	for _, paise := range s.weddingByDay(ctx, r.From, r.To) {
 		cf.Wedding += paise
 	}

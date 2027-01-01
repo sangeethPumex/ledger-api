@@ -34,7 +34,7 @@ type TxnView struct {
 	Credit bool   `json:"credit"`
 }
 
-// Flow is one node of the money-flow chart. Tone: income, spend, discretionary, invest, gap or net.
+// Flow is one node of the money-flow chart. Tone: income, spend, discretionary, invest, gap, net or card.
 type Flow struct {
 	ID    string    `json:"id"`
 	Name  string    `json:"name"`
@@ -66,9 +66,6 @@ type Cashflow struct {
 	Daily        []Day    `json:"daily"`
 	EarlierSpent int64    `json:"earlierSpentPaise"` // before Catalyst, already included above
 	Wedding      int64    `json:"weddingPaise"`      // the part of Spent linked to wedding expenses
-	// CardPayments is what was paid toward credit card bills in the period. The purchases it settles are already in Spent, so it is shown
-	// beside the flow and never added to any total.
-	CardPayments *Flow `json:"cardPayments,omitempty"`
 }
 
 func classify(name string) string {
@@ -109,9 +106,17 @@ func topFlows(flows []Flow, keep int, other, tone string) []Flow {
 	return append(flows[:keep:keep], o)
 }
 
+// Ids of the two credit card nodes. The chart panel uses them to avoid counting a purchase and its bill twice.
+const (
+	chargedID = "card-charged"
+	billsID   = "out-card-bills"
+)
+
 // buildCashflow turns classified flows into the chart model. Income = credits typed "income"; spending = expense/atm/emi debits;
 // categories named like investments count as invested, not spent. Both sides always add up: a shortfall shows as "From savings".
-func buildCashflow(income, out []Flow, earlierIncome, earlierSpent int64) Cashflow {
+// Net is cash: a purchase on a card takes none until its bill is paid, so charged (the card purchases inside out) comes in as a source
+// and bills (what was paid toward cards, whenever the purchases were made) goes out. Either may be nil. Spent stays what was bought.
+func buildCashflow(income, out []Flow, charged, bills *Flow, earlierIncome, earlierSpent int64) Cashflow {
 	if earlierIncome > 0 {
 		income = append(income, Flow{ID: "in-earlier", Name: "Earlier this month", Tone: "income", Paise: earlierIncome, Txns: []TxnView{}})
 	}
@@ -133,16 +138,28 @@ func buildCashflow(income, out []Flow, earlierIncome, earlierSpent int64) Cashfl
 		}
 	}
 	cf.Net, cf.EarlierSpent = cf.Income-cf.Spent-cf.Invested, earlierSpent
+	if charged != nil {
+		cf.Net += charged.Paise
+	}
+	if bills != nil {
+		cf.Net -= bills.Paise
+	}
 	if cf.Income > 0 {
 		r := float64(cf.Income-cf.Spent) / float64(cf.Income)
 		cf.SavingsRate = &r
 	}
 	cf.Sources = topFlows(income, 3, "Other income", "income")
+	if charged != nil {
+		cf.Sources = append(cf.Sources, *charged)
+	}
 	if cf.Net < 0 {
 		cf.Sources = append(cf.Sources, Flow{ID: "gap", Name: "From savings", Tone: "gap", Paise: -cf.Net, Txns: []TxnView{}})
 	}
 	sortFlows(invest)
 	cf.Dests = append(topFlows(spend, 7, "Other", "spend"), invest...)
+	if bills != nil {
+		cf.Dests = append(cf.Dests, *bills)
+	}
 	if cf.Net > 0 {
 		cf.Dests = append(cf.Dests, Flow{ID: "net", Name: "Left over", Tone: "net", Paise: cf.Net, Txns: []TxnView{}})
 	}
