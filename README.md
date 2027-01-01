@@ -213,6 +213,7 @@ The image is a small static binary on Alpine and runs as a non-root user. Settin
 - Set `DATABASE_URL` and `INGEST_TOKEN`. The server applies pending migrations at startup; an unreachable database is waited for (retry, 1 s growing to 30 s), not a crash.
 - On the EC2 host, [deploy/run.sh](deploy/run.sh) runs the container on network `appnet` (where Postgres `pg` lives) with the port bound to `127.0.0.1:8081`, reading its settings from `/etc/finance/backend.env` (template: [deploy/backend.env.example](deploy/backend.env.example)).
 - ledger-api calls `POST /finance/api/internal/raw-messages` (also served at `/internal/raw-messages`) over HTTPS, so the nginx rule for `/finance/api` already covers it.
+- The phone can skip the forwarder: `POST /finance/api/raw-transactions` with its own key in `X-API-Key` and `{"message", "lat", "lng"}`. The same text within 2 minutes is stored once.
 - `go run ./cmd/backfillraw` copies pending SMS left in the old database (`OLD_NEON_URL`) into `DATABASE_URL`; add `-apply` to write.
 - Put a reverse proxy (nginx) in front and forward to `127.0.0.1:$PORT`.
 - A **502 from nginx** means the process is not running or the port does not match. Check `ss -ltnp | grep <PORT>` and the process logs. A missing variable or an unreachable database stops the server at startup with a clear message.

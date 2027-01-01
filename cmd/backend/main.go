@@ -179,6 +179,8 @@ func main() {
 	// more specific pattern wins over the signed-in API's prefix.
 	root.Handle("POST /internal/raw-messages", ing)
 	root.Handle("POST /finance/api/internal/raw-messages", ing)
+	// The phone's Shortcut can also post each SMS itself, with only its own key.
+	root.HandleFunc("POST /finance/api/raw-transactions", ing.ServeDirect)
 	root.HandleFunc("POST /finance/api/auth/login", sessions.Login)
 	root.HandleFunc("POST /finance/api/auth/logout", sessions.Logout)
 	// The public wedding and reception sites post guests' replies here, so no sign-in. Reading them needs one (GET /card-rsvps).

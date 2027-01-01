@@ -71,3 +71,35 @@ func TestIngestStoresOnceAndParses(t *testing.T) {
 		t.Errorf("parsing was started %d times, want once (the repeat adds nothing)", parsed)
 	}
 }
+
+func TestDirectFromPhone(t *testing.T) {
+	d := dbtest.New(t)
+	hash := sha256.Sum256([]byte("phone-key-direct"))
+	if _, err := d.Exec(t.Context(), `UPDATE ledger.users SET ingest_key_hash = $2 WHERE id = $1`, d.UserID, hash[:]); err != nil {
+		t.Fatal(err)
+	}
+	parsed := 0
+	g := &Ingest{Pool: d.Pool}
+	g.Register(d.UserID, Target{Svc: NewService(d), Parse: func() { parsed++ }})
+	send := func(key, body string) int { return post(http.HandlerFunc(g.ServeDirect), "", key, body) }
+
+	for _, c := range []struct {
+		name, key, body string
+		want            int
+	}{
+		{"unknown key", "nope", `{"message":"a"}`, 401},
+		{"empty message", "phone-key-direct", `{"message":" "}`, 400},
+		{"numbers", "phone-key-direct", `{"message":"a","lat":12.9,"lng":77.6}`, 201},
+		{"sent again", "phone-key-direct", `{"message":"a","lat":12.9,"lng":77.6}`, 200},
+		{"texts", "phone-key-direct", `{"message":"b","lat":"12.9","lng":"77.6"}`, 201},
+		{"no fix", "phone-key-direct", `{"message":"c","lat":"","lng":""}`, 201},
+	} {
+		if got := send(c.key, c.body); got != c.want {
+			t.Errorf("%s: %d, want %d", c.name, got, c.want)
+		}
+	}
+	var n, placed int
+	if err := d.QueryRow(t.Context(), `SELECT count(*), count(lat) FROM ledger.raw_transactions WHERE user_id = $1`, d.UserID).Scan(&n, &placed); err != nil || n != 3 || placed != 2 || parsed != 3 {
+		t.Errorf("stored %d, placed %d, parsed %d, %v", n, placed, parsed, err)
+	}
+}
