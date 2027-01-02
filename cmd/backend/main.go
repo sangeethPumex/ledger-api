@@ -214,7 +214,7 @@ func plannerPerson(u user) planner.Person {
 // build wires every module over one user's rows and returns their API.
 func build(ctx context.Context, d *db.DB, u user, chatLLM, parseLLM *nim.Client, store *vehicles.Store, plannerDB *mongo.Database, plannerFiles planner.Files, team []planner.Person, yahooURL string, ing *raw_transactions.Ingest) http.Handler {
 	// The slowest pages answer from memory for a short while. Any write through the API or a newly parsed transaction empties it.
-	cache := middleware.NewCache(45*time.Second, "/dashboard", "/dashboard/daily", "/dashboard/networth", "/insights", "/insights/patterns")
+	cache := middleware.NewCache(45*time.Second, "/dashboard", "/dashboard/daily", "/dashboard/monthly", "/dashboard/networth", "/insights", "/insights/patterns")
 	auth := cache.Wrap                                   // the session was checked by middleware.BySession, before any cache is read
 	jobs := cwlog.WithUser(context.Background(), u.Name) // labels the background jobs' log events
 	rawSvc := raw_transactions.NewService(d)

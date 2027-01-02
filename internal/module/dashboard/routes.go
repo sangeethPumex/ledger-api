@@ -60,6 +60,16 @@ func (c *Controller) Daily(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, 200, days)
 }
 
+func (c *Controller) Monthly(w http.ResponseWriter, r *http.Request) {
+	months, err := c.svc.Monthly(r.Context(), time.Now())
+	if err != nil {
+		log.Printf("dashboard: monthly: %v", err)
+		httpx.Err(w, 500, "could not compute monthly figures")
+		return
+	}
+	httpx.WriteJSON(w, 200, months)
+}
+
 func (c *Controller) Get(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	rng, key, ok := c.period(w, r, now)
@@ -107,6 +117,7 @@ func advicePrompt(d *Response, p *profile.Profile) string {
 
 func RegisterRoutes(mux *http.ServeMux, c *Controller, auth func(http.Handler) http.Handler) {
 	mux.Handle("GET /dashboard", auth(http.HandlerFunc(c.Get)))
+	mux.Handle("GET /dashboard/monthly", auth(http.HandlerFunc(c.Monthly)))
 	mux.Handle("GET /dashboard/daily", auth(http.HandlerFunc(c.Daily)))
 	mux.Handle("GET /dashboard/networth", auth(http.HandlerFunc(c.NetWorth)))
 	mux.Handle("POST /dashboard/chat", auth(http.HandlerFunc(c.Chat)))
